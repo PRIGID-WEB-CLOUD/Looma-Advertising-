@@ -131,7 +131,7 @@ export const PublisherWorkspace: React.FC<PublisherWorkspaceProps> = ({ activeTa
   const [inspectedPlacementId, setInspectedPlacementId] = useState<string | null>(null);
 
   const [withdrawUsd, setWithdrawUsd] = useState('100');
-  const [payoutMethodType, setPayoutMethodType] = useState('bank_transfer');
+  const [payoutMethodType, setPayoutMethodType] = useState('looma_pay');
   const [payoutDestination, setPayoutDestination] = useState('');
 
   // Field-level inline validation states
@@ -216,7 +216,9 @@ export const PublisherWorkspace: React.FC<PublisherWorkspaceProps> = ({ activeTa
       setProperties(pr.properties);
       setPlacements(pl.placements);
       setEarnings(er);
-      setPayoutMethodType(ov.account.payout_method_type || 'bank_transfer');
+      setPayoutMethodType(
+        ov.account.payout_method_type === 'looma_pay' ? 'looma_pay' : 'looma_pay'
+      );
       setPayoutDestination(ov.account.payout_destination || '');
       if (pr.properties.length > 0 && !placeForm.propertyId) {
         setPlaceForm((prev) => ({ ...prev, propertyId: pr.properties[0].id }));
@@ -1630,14 +1632,12 @@ let ad = try await client.requestAd(
                 aria-describedby={payoutErrors.payoutMethodType ? 'pub-payout-method-err' : undefined}
                 className={`w-full px-3 py-2 text-sm rounded-lg border ${fieldBorderClass(Boolean(payoutErrors.payoutMethodType))} bg-white dark:bg-slate-950`}
               >
-                <option value="bank_transfer">International Bank Transfer</option>
-                <option value="paystack">Paystack Settlement</option>
-                <option value="flutterwave">Flutterwave Payout</option>
+                <option value="looma_pay">Looma Pay Settlement</option>
               </select>
               <FieldError id="pub-payout-method-err" message={payoutErrors.payoutMethodType} />
             </div>
             <div>
-              <label htmlFor="pub-payout-dest" className="block text-xs font-medium mb-1">Destination Account / IBAN</label>
+              <label htmlFor="pub-payout-dest" className="block text-xs font-medium mb-1">Looma Pay Payout Destination</label>
               <input
                 id="pub-payout-dest"
                 type="text"
@@ -1648,7 +1648,7 @@ let ad = try await client.requestAd(
                 }}
                 aria-invalid={Boolean(payoutErrors.payoutDestination)}
                 aria-describedby={payoutErrors.payoutDestination ? 'pub-payout-dest-err' : undefined}
-                placeholder="IBAN / Settlement Account Reference"
+                placeholder="Looma Pay account ID or bank settlement reference"
                 className={`w-full px-3 py-2 text-sm rounded-lg border ${fieldBorderClass(Boolean(payoutErrors.payoutDestination))} bg-white dark:bg-slate-950`}
               />
               <FieldError id="pub-payout-dest-err" message={payoutErrors.payoutDestination} />

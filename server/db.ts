@@ -5,6 +5,7 @@ import {
   convertPlaceholdersToPg,
   createPgQueryClient,
   createPostgresDb,
+  ensurePostgresSchemaUpgrades,
   shouldUsePostgresSsl,
   withTransaction,
   type DbClient,
@@ -122,7 +123,7 @@ const SQLITE_SCHEMA_DDL = `
     approval_status TEXT NOT NULL DEFAULT 'pending',
     traffic_quality_score INTEGER NOT NULL DEFAULT 95,
     custom_revenue_share_bps INTEGER,
-    payout_method_type TEXT NOT NULL DEFAULT 'bank_transfer',
+    payout_method_type TEXT NOT NULL DEFAULT 'looma_pay',
     payout_destination TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
   );
@@ -159,7 +160,7 @@ const SQLITE_SCHEMA_DDL = `
     objective TEXT NOT NULL,
     pricing_model TEXT NOT NULL CHECK (pricing_model IN ('CPM', 'CPC', 'CPA', 'CPI', 'CPV', 'FIXED')),
     bidding_strategy TEXT NOT NULL DEFAULT 'manual',
-    status TEXT NOT NULL DEFAULT 'pending_review' CHECK (status IN ('draft', 'pending_review', 'active', 'paused', 'rejected', 'archived', 'suspended')),
+    status TEXT NOT NULL DEFAULT 'pending_review' CHECK (status IN ('draft', 'pending_review', 'pending', 'active', 'paused', 'finished', 'rejected', 'archived', 'suspended')),
     moderation_status TEXT NOT NULL DEFAULT 'pending' CHECK (moderation_status IN ('pending', 'approved', 'rejected', 'suspended')),
     start_date TEXT NOT NULL,
     end_date TEXT NOT NULL,
@@ -420,7 +421,7 @@ const SQLITE_SCHEMA_DDL = `
   CREATE TABLE IF NOT EXISTS deposits (
     id TEXT PRIMARY KEY,
     advertiser_id TEXT NOT NULL REFERENCES advertiser_accounts(id),
-    provider TEXT NOT NULL CHECK (provider IN ('paystack', 'flutterwave', 'stripe', 'bank_transfer')),
+    provider TEXT NOT NULL CHECK (provider IN ('looma_pay', 'bank_transfer', 'paystack', 'flutterwave', 'stripe')),
     provider_ref TEXT NOT NULL,
     idempotency_key TEXT NOT NULL UNIQUE,
     amount_micros INTEGER NOT NULL CHECK (amount_micros > 0),
@@ -674,6 +675,7 @@ const SQLITE_SCHEMA_DDL = `
 export async function initSchema(db: DbClient): Promise<void> {
   if (db.dialect === 'postgres') {
     await db.exec(POSTGRES_SCHEMA_DDL);
+    await ensurePostgresSchemaUpgrades(db);
     return;
   }
 
@@ -691,6 +693,66 @@ export async function initSchema(db: DbClient): Promise<void> {
   const pubCols = await db.query<{ name: string }>('PRAGMA table_info(publisher_accounts)');
   if (!pubCols.some((c) => c.name === 'publisher_type')) {
     await db.exec("ALTER TABLE publisher_accounts ADD COLUMN publisher_type TEXT NOT NULL DEFAULT 'third_party'");
+  }
+
+  const campTable = await db.queryOne<{ sql: string }>(
+    "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'campaigns'"
+  );
+  if (campTable?.sql && !campTable.sql.includes("'finished'")) {
+    await db.exec(`
+      PRAGMA foreign_keys = OFF;
+      BEGIN IMMEDIATE;
+      CREATE TABLE campaigns_migrated (
+        id TEXT PRIMARY KEY,
+        advertiser_id TEXT NOT NULL REFERENCES advertiser_accounts(id),
+        name TEXT NOT NULL,
+        objective TEXT NOT NULL,
+        pricing_model TEXT NOT NULL CHECK (pricing_model IN ('CPM', 'CPC', 'CPA', 'CPI', 'CPV', 'FIXED')),
+        bidding_strategy TEXT NOT NULL DEFAULT 'manual',
+        status TEXT NOT NULL DEFAULT 'pending_review' CHECK (status IN ('draft', 'pending_review', 'pending', 'active', 'paused', 'finished', 'rejected', 'archived', 'suspended')),
+        moderation_status TEXT NOT NULL DEFAULT 'pending' CHECK (moderation_status IN ('pending', 'approved', 'rejected', 'suspended')),
+        start_date TEXT NOT NULL,
+        end_date TEXT NOT NULL,
+        frequency_cap_per_session INTEGER NOT NULL DEFAULT 3,
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+      INSERT INTO campaigns_migrated (id, advertiser_id, name, objective, pricing_model, bidding_strategy, status, moderation_status, start_date, end_date, frequency_cap_per_session, created_at, updated_at)
+      SELECT id, advertiser_id, name, objective, pricing_model, bidding_strategy, status, moderation_status, start_date, end_date, frequency_cap_per_session, created_at, updated_at FROM campaigns;
+      DROP TABLE campaigns;
+      ALTER TABLE campaigns_migrated RENAME TO campaigns;
+      CREATE INDEX IF NOT EXISTS idx_campaigns_advertiser ON campaigns(advertiser_id);
+      CREATE INDEX IF NOT EXISTS idx_campaigns_status ON campaigns(status, moderation_status);
+      COMMIT;
+      PRAGMA foreign_keys = ON;
+    `);
+  }
+
+  const depTable = await db.queryOne<{ sql: string }>(
+    "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'deposits'"
+  );
+  if (depTable?.sql && !depTable.sql.includes("'looma_pay'")) {
+    await db.exec(`
+      PRAGMA foreign_keys = OFF;
+      BEGIN IMMEDIATE;
+      CREATE TABLE deposits_migrated (
+        id TEXT PRIMARY KEY,
+        advertiser_id TEXT NOT NULL REFERENCES advertiser_accounts(id),
+        provider TEXT NOT NULL CHECK (provider IN ('looma_pay', 'bank_transfer', 'paystack', 'flutterwave', 'stripe')),
+        provider_ref TEXT NOT NULL,
+        idempotency_key TEXT NOT NULL UNIQUE,
+        amount_micros INTEGER NOT NULL CHECK (amount_micros > 0),
+        currency TEXT NOT NULL DEFAULT 'USD',
+        status TEXT NOT NULL DEFAULT 'completed' CHECK (status IN ('pending', 'completed', 'failed', 'refunded')),
+        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+      INSERT INTO deposits_migrated (id, advertiser_id, provider, provider_ref, idempotency_key, amount_micros, currency, status, created_at)
+      SELECT id, advertiser_id, provider, provider_ref, idempotency_key, amount_micros, currency, status, created_at FROM deposits;
+      DROP TABLE deposits;
+      ALTER TABLE deposits_migrated RENAME TO deposits;
+      COMMIT;
+      PRAGMA foreign_keys = ON;
+    `);
   }
 }
 

@@ -22,6 +22,7 @@ import {
   type ReserveBudgetResult,
 } from '../modules/budgetReservations';
 import { getFeatureFlags, isPublisherEligibleForDelivery } from '../modules/featureFlags';
+import { syncFinishedCampaigns } from '../modules/campaignLifecycle';
 import { recordAdDeliveryMetric, recordFraudBlockedMetric } from '../modules/monitoring';
 import {
   asTrimmedString,
@@ -39,7 +40,7 @@ function parseJsonArray(raw: string, fallback: string[]): string[] {
   }
 }
 
-async function settlePublisherRevenueInTx(
+export async function settlePublisherRevenueInTx(
   tx: DbClient,
   params: {
     publisherId: string;
@@ -243,6 +244,8 @@ export function createAdDeliveryRouter(
     for (const row of freqRows) {
       sessionImpressionCounts[row.campaign_id] = Number(row.cnt);
     }
+
+    await syncFinishedCampaigns(db);
 
     // Load active candidate campaigns joined with targeting, budgets, creatives, and wallet balance
     const rows = await db.query<{

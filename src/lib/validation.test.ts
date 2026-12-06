@@ -361,7 +361,13 @@ test('Publisher and Admin validators', () => {
   assert.ok(badPlc.errors.floorCpmUsd);
 
   assert.equal(validatePayoutMethodInput({ payoutMethodType: 'wire', payoutDestination: '123' }).valid, false);
-  assert.equal(validatePayoutMethodInput({ payoutMethodType: 'paystack', payoutDestination: 'NG-ACCT-001122' }).valid, true);
+  assert.equal(validatePayoutMethodInput({ payoutMethodType: 'paystack', payoutDestination: 'NG-ACCT-001122' }).valid, false);
+  assert.equal(validatePayoutMethodInput({ payoutMethodType: 'bank_transfer', payoutDestination: 'US-ACH-9910' }).valid, false);
+  assert.equal(validatePayoutMethodInput({ payoutMethodType: 'looma_pay', payoutDestination: 'LP-SETTLE-001122' }).valid, true);
+  assert.equal(validateDepositInput({ amountUsd: 100, provider: 'paystack' }).valid, false);
+  assert.equal(validateDepositInput({ amountUsd: 100, provider: 'stripe' }).valid, false);
+  assert.equal(validateDepositInput({ amountUsd: 100, provider: 'bank_transfer' }).valid, false);
+  assert.equal(validateDepositInput({ amountUsd: 100, provider: 'looma_pay' }).valid, true);
 
   const badWdr = validateWithdrawalInput({ amountUsd: 20, minPayoutUsd: 50, maxAvailableUsd: 100 });
   assert.equal(badWdr.valid, false);

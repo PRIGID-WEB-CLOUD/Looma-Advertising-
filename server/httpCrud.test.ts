@@ -16,6 +16,8 @@ import { createPublisherRouter } from './routes/publisher';
 import { createAdminRouter } from './routes/admin';
 import { createPublicAndAuthRouter } from './routes/publicAndAuth';
 import { createLoomaIntegrationRouter } from './routes/loomaIntegration';
+import { signLoomaPayWebhookPayload } from './modules/loomaPayClient';
+import { startMockLoomaPayServer } from './modules/loomaPayTestHelper';
 import { generateTotpCode } from './security';
 
 const MEDIA_EXT_TO_MIME: Record<string, string> = {
@@ -660,27 +662,54 @@ test('HTTP E2E: Advertiser Full CRUD (GET/POST/PUT/PATCH/DELETE), Media Upload/D
     assert.equal(csvRes.status, 200);
     assert.ok((await csvRes.text()).includes('Campaign ID,Campaign Name'));
 
-    // Billing: deposit + idempotency + refund
-    const dep1 = await reqJson('/api/advertiser/deposit', {
-      method: 'POST',
-      token: advToken,
-      body: { amountUsd: 150, provider: 'paystack', idempotencyKey: 'idem_http_test_1' },
-    });
-    assert.equal(dep1.status, 201);
-    const depReplay = await reqJson('/api/advertiser/deposit', {
-      method: 'POST',
-      token: advToken,
-      body: { amountUsd: 150, provider: 'paystack', idempotencyKey: 'idem_http_test_1' },
-    });
-    assert.equal(depReplay.status, 200);
-    assert.equal(depReplay.data.duplicate, true);
+    // Billing: Looma Pay checkout + idempotency + status verification + refund
+    const mockLp = await startMockLoomaPayServer();
+    const prevLpKey = process.env.LOOMA_PAY_SYSTEM_KEY;
+    const prevLpUrl = process.env.LOOMA_PAY_BASE_URL;
+    process.env.LOOMA_PAY_SYSTEM_KEY = mockLp.systemKey;
+    process.env.LOOMA_PAY_BASE_URL = mockLp.baseUrl;
+    try {
+      const dep1 = await reqJson('/api/advertiser/deposit', {
+        method: 'POST',
+        token: advToken,
+        body: { amountUsd: 150, provider: 'looma_pay', idempotencyKey: 'idem_http_test_1' },
+      });
+      assert.equal(dep1.status, 201);
+      assert.equal(dep1.data.provider, 'looma_pay');
+      assert.equal(dep1.data.status, 'pending');
+      assert.ok(dep1.data.checkoutUrl);
 
-    const refund = await reqJson('/api/advertiser/refund', {
-      method: 'POST',
-      token: advToken,
-      body: { amountUsd: 25, reason: 'Test partial refund' },
-    });
-    assert.equal(refund.status, 201);
+      const depReplay = await reqJson('/api/advertiser/deposit', {
+        method: 'POST',
+        token: advToken,
+        body: { amountUsd: 150, provider: 'looma_pay', idempotencyKey: 'idem_http_test_1' },
+      });
+      assert.equal(depReplay.status, 200);
+      assert.equal(depReplay.data.duplicate, true);
+
+      mockLp.markPaid(dep1.data.providerRef);
+      const depVerify = await reqJson(`/api/advertiser/deposits/${dep1.data.depositId}/verify`, {
+        method: 'POST',
+        token: advToken,
+      });
+      assert.equal(depVerify.status, 200);
+      assert.equal(depVerify.data.verified, true);
+      assert.equal(depVerify.data.status, 'completed');
+
+      const refund = await reqJson('/api/advertiser/refund', {
+        method: 'POST',
+        token: advToken,
+        body: { amountUsd: 25, reason: 'Test partial refund' },
+      });
+      assert.equal(refund.status, 201);
+      assert.ok(refund.data.refundReference);
+    } finally {
+      if (prevLpKey !== undefined) process.env.LOOMA_PAY_SYSTEM_KEY = prevLpKey;
+      else delete process.env.LOOMA_PAY_SYSTEM_KEY;
+      if (prevLpUrl !== undefined) process.env.LOOMA_PAY_BASE_URL = prevLpUrl;
+      else delete process.env.LOOMA_PAY_BASE_URL;
+      await mockLp.close();
+    }
 
     const billing = await reqJson('/api/advertiser/billing', { token: advToken });
     assert.equal(billing.status, 200);
@@ -692,14 +721,15 @@ test('HTTP E2E: Advertiser Full CRUD (GET/POST/PUT/PATCH/DELETE), Media Upload/D
 
 test('HTTP E2E: Publisher CRUD, Admin Operations, Appeals, Withdrawals, Hardened Looma Adapter, Ad Delivery & Fail-Closed Webhooks', async () => {
   const { reqJson, authenticateTestActors, close } = await startTestServer();
+  const mockLp = await startMockLoomaPayServer();
   const prevAdapterKey = process.env.LOOMA_ADAPTER_KEY;
-  const prevPaystackSecret = process.env.PAYSTACK_WEBHOOK_SECRET;
-  const prevFlwHash = process.env.FLUTTERWAVE_WEBHOOK_HASH;
-  const prevStripeSecret = process.env.STRIPE_WEBHOOK_SECRET;
+  const prevLpKey = process.env.LOOMA_PAY_SYSTEM_KEY;
+  const prevLpUrl = process.env.LOOMA_PAY_BASE_URL;
+  const prevLpWebhookSecret = process.env.LOOMA_PAY_WEBHOOK_SECRET;
   delete process.env.LOOMA_ADAPTER_KEY;
-  delete process.env.PAYSTACK_WEBHOOK_SECRET;
-  delete process.env.FLUTTERWAVE_WEBHOOK_HASH;
-  delete process.env.STRIPE_WEBHOOK_SECRET;
+  delete process.env.LOOMA_PAY_WEBHOOK_SECRET;
+  process.env.LOOMA_PAY_SYSTEM_KEY = mockLp.systemKey;
+  process.env.LOOMA_PAY_BASE_URL = mockLp.baseUrl;
 
   try {
     const { advToken, pubToken, adminToken } = await authenticateTestActors();
@@ -778,7 +808,7 @@ test('HTTP E2E: Publisher CRUD, Admin Operations, Appeals, Withdrawals, Hardened
         await reqJson('/api/publisher/payout-method', {
           method: 'PATCH',
           token: pubToken,
-          body: { payoutMethodType: 'bank_transfer', payoutDestination: 'US-ACH-9910' },
+          body: { payoutMethodType: 'looma_pay', payoutDestination: 'LP-SETTLE-9910' },
         })
       ).status,
       200
@@ -1108,132 +1138,72 @@ test('HTTP E2E: Publisher CRUD, Admin Operations, Appeals, Withdrawals, Hardened
       assert.equal(relRes.status, 200);
     }
 
-    // Payment webhooks MUST fail closed (503) when secrets are unconfigured
+    // Looma Pay webhook MUST fail closed (503) when LOOMA_PAY_WEBHOOK_SECRET is unconfigured
     assert.equal(
       (
-        await reqJson('/api/webhooks/payments/paystack', {
+        await reqJson('/api/webhooks/payments/looma_pay', {
           method: 'POST',
-          body: { eventId: 'evt_unconfigured_1', advertiserId: 'adv_1', amountUsd: 500 },
-        })
-      ).status,
-      503
-    );
-    assert.equal(
-      (
-        await reqJson('/api/webhooks/payments/flutterwave', {
-          method: 'POST',
-          body: { eventId: 'evt_unconfigured_2', advertiserId: 'adv_1', amountUsd: 500 },
-        })
-      ).status,
-      503
-    );
-    assert.equal(
-      (
-        await reqJson('/api/webhooks/payments/stripe', {
-          method: 'POST',
-          body: { eventId: 'evt_unconfigured_3', advertiserId: 'adv_1', amountUsd: 500 },
+          body: { id: 'evt_unconfigured_1', type: 'payment.succeeded', data: { advertiserId: 'adv_1', amountMinor: 50000 } },
         })
       ).status,
       503
     );
 
-    // Configure webhook secrets -> invalid signatures rejected (401), valid signatures succeed (200)
-    process.env.PAYSTACK_WEBHOOK_SECRET = 'paystack-test-secret';
-    process.env.FLUTTERWAVE_WEBHOOK_HASH = 'flw-test-hash';
-    process.env.STRIPE_WEBHOOK_SECRET = 'stripe-test-secret';
+    // Legacy payment providers are rejected with 400
+    for (const legacy of ['paystack', 'flutterwave', 'stripe', 'unknown_provider']) {
+      assert.equal(
+        (
+          await reqJson(`/api/webhooks/payments/${legacy}`, {
+            method: 'POST',
+            body: { id: `evt_${legacy}_bad`, advertiserId: 'adv_1', amountMinor: 1000 },
+          })
+        ).status,
+        400
+      );
+    }
 
-    const psPayload = JSON.stringify({ eventId: 'evt_paystack_e2e_1', advertiserId: 'adv_1', amountUsd: 50 });
-    const psBad = await reqJson('/api/webhooks/payments/paystack', {
-      method: 'POST',
-      headers: { 'x-paystack-signature': 'deadbeef' },
-      body: psPayload,
+    // Configure Looma Pay webhook secret -> invalid signatures rejected (401), valid signatures succeed (200)
+    process.env.LOOMA_PAY_WEBHOOK_SECRET = 'looma-pay-e2e-webhook-secret';
+
+    const lpPayload = JSON.stringify({
+      id: 'evt_looma_pay_e2e_1',
+      type: 'payment.succeeded',
+      data: { advertiserId: 'adv_1', amountMinor: 5000, currency: 'USD' },
     });
-    assert.equal(psBad.status, 401);
-
-    const psSig = crypto.createHmac('sha512', process.env.PAYSTACK_WEBHOOK_SECRET).update(psPayload).digest('hex');
-    const wh1 = await reqJson('/api/webhooks/payments/paystack', {
+    const lpBad = await reqJson('/api/webhooks/payments/looma_pay', {
       method: 'POST',
-      headers: { 'x-paystack-signature': psSig },
-      body: psPayload,
+      headers: { 'x-looma-signature': `t=${Math.floor(Date.now() / 1000)},v1=deadbeef` },
+      body: lpPayload,
+    });
+    assert.equal(lpBad.status, 401);
+
+    const { signatureHeader } = signLoomaPayWebhookPayload(lpPayload, process.env.LOOMA_PAY_WEBHOOK_SECRET);
+    const wh1 = await reqJson('/api/webhooks/payments/looma_pay', {
+      method: 'POST',
+      headers: { 'x-looma-signature': signatureHeader },
+      body: lpPayload,
     });
     assert.equal(wh1.status, 200);
     assert.equal(wh1.data.duplicate, false);
     assert.equal(wh1.data.signatureVerified, true);
 
-    const whDup = await reqJson('/api/webhooks/payments/paystack', {
+    const whDup = await reqJson('/api/webhooks/payments/looma_pay', {
       method: 'POST',
-      headers: { 'x-paystack-signature': psSig },
-      body: psPayload,
+      headers: { 'x-looma-signature': signatureHeader },
+      body: lpPayload,
     });
     assert.equal(whDup.status, 200);
     assert.equal(whDup.data.duplicate, true);
-
-    assert.equal(
-      (
-        await reqJson('/api/webhooks/payments/flutterwave', {
-          method: 'POST',
-          headers: { 'verif-hash': 'wrong-hash' },
-          body: { eventId: 'evt_flw_bad', advertiserId: 'adv_1', amountUsd: 25 },
-        })
-      ).status,
-      401
-    );
-    assert.equal(
-      (
-        await reqJson('/api/webhooks/payments/flutterwave', {
-          method: 'POST',
-          headers: { 'verif-hash': process.env.FLUTTERWAVE_WEBHOOK_HASH },
-          body: { eventId: 'evt_flw_e2e_1', advertiserId: 'adv_1', amountUsd: 25 },
-        })
-      ).status,
-      200
-    );
-
-    const stripePayload = JSON.stringify({ eventId: 'evt_stripe_e2e_1', advertiserId: 'adv_1', amountUsd: 30 });
-    const stripeTs = Math.floor(Date.now() / 1000);
-    const stripeSig = crypto
-      .createHmac('sha256', process.env.STRIPE_WEBHOOK_SECRET)
-      .update(`${stripeTs}.${stripePayload}`)
-      .digest('hex');
-    assert.equal(
-      (
-        await reqJson('/api/webhooks/payments/stripe', {
-          method: 'POST',
-          headers: { 'stripe-signature': `t=${stripeTs},v1=invalid` },
-          body: stripePayload,
-        })
-      ).status,
-      401
-    );
-    assert.equal(
-      (
-        await reqJson('/api/webhooks/payments/stripe', {
-          method: 'POST',
-          headers: { 'stripe-signature': `t=${stripeTs},v1=${stripeSig}` },
-          body: stripePayload,
-        })
-      ).status,
-      200
-    );
-
-    assert.equal(
-      (
-        await reqJson('/api/webhooks/payments/unknown_provider', {
-          method: 'POST',
-          body: { eventId: 'evt_bad', advertiserId: 'adv_1', amountUsd: 10 },
-        })
-      ).status,
-      400
-    );
   } finally {
     if (prevAdapterKey !== undefined) process.env.LOOMA_ADAPTER_KEY = prevAdapterKey;
     else delete process.env.LOOMA_ADAPTER_KEY;
-    if (prevPaystackSecret !== undefined) process.env.PAYSTACK_WEBHOOK_SECRET = prevPaystackSecret;
-    else delete process.env.PAYSTACK_WEBHOOK_SECRET;
-    if (prevFlwHash !== undefined) process.env.FLUTTERWAVE_WEBHOOK_HASH = prevFlwHash;
-    else delete process.env.FLUTTERWAVE_WEBHOOK_HASH;
-    if (prevStripeSecret !== undefined) process.env.STRIPE_WEBHOOK_SECRET = prevStripeSecret;
-    else delete process.env.STRIPE_WEBHOOK_SECRET;
+    if (prevLpKey !== undefined) process.env.LOOMA_PAY_SYSTEM_KEY = prevLpKey;
+    else delete process.env.LOOMA_PAY_SYSTEM_KEY;
+    if (prevLpUrl !== undefined) process.env.LOOMA_PAY_BASE_URL = prevLpUrl;
+    else delete process.env.LOOMA_PAY_BASE_URL;
+    if (prevLpWebhookSecret !== undefined) process.env.LOOMA_PAY_WEBHOOK_SECRET = prevLpWebhookSecret;
+    else delete process.env.LOOMA_PAY_WEBHOOK_SECRET;
+    await mockLp.close();
     await close();
   }
 });

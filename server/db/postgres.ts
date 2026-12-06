@@ -206,6 +206,51 @@ export function createPgQueryClient(
   return client;
 }
 
+export async function ensurePostgresSchemaUpgrades(db: DbClient): Promise<void> {
+  await db.exec(`
+    DO $$
+    DECLARE
+      cons_name TEXT;
+    BEGIN
+      SELECT c.conname INTO cons_name
+      FROM pg_constraint c
+      JOIN pg_class t ON c.conrelid = t.oid
+      WHERE t.relname = 'campaigns'
+        AND c.contype = 'c'
+        AND pg_get_constraintdef(c.oid) LIKE '%status%'
+        AND pg_get_constraintdef(c.oid) NOT LIKE '%moderation_status%'
+        AND pg_get_constraintdef(c.oid) NOT LIKE '%finished%';
+
+      IF cons_name IS NOT NULL THEN
+        EXECUTE format('ALTER TABLE campaigns DROP CONSTRAINT %I', cons_name);
+        ALTER TABLE campaigns ADD CONSTRAINT campaigns_status_check
+          CHECK (status IN ('draft', 'pending_review', 'pending', 'active', 'paused', 'finished', 'rejected', 'archived', 'suspended'));
+      END IF;
+    END $$;
+  `);
+
+  await db.exec(`
+    DO $$
+    DECLARE
+      dep_cons_name TEXT;
+    BEGIN
+      SELECT c.conname INTO dep_cons_name
+      FROM pg_constraint c
+      JOIN pg_class t ON c.conrelid = t.oid
+      WHERE t.relname = 'deposits'
+        AND c.contype = 'c'
+        AND pg_get_constraintdef(c.oid) LIKE '%provider%'
+        AND pg_get_constraintdef(c.oid) NOT LIKE '%looma_pay%';
+
+      IF dep_cons_name IS NOT NULL THEN
+        EXECUTE format('ALTER TABLE deposits DROP CONSTRAINT %I', dep_cons_name);
+        ALTER TABLE deposits ADD CONSTRAINT deposits_provider_check
+          CHECK (provider IN ('looma_pay', 'bank_transfer', 'paystack', 'flutterwave', 'stripe'));
+      END IF;
+    END $$;
+  `);
+}
+
 export async function createPostgresClientDb(
   connectionString: string,
   options?: { ensureSchema?: boolean }
@@ -220,6 +265,7 @@ export async function createPostgresClientDb(
   const db = createPgQueryClient(client, drizzle(client, { schema }), undefined, false, client);
   if (options?.ensureSchema) {
     await db.exec(POSTGRES_SCHEMA_DDL);
+    await ensurePostgresSchemaUpgrades(db);
   }
   return db;
 }
@@ -240,6 +286,7 @@ export async function createPostgresDb(connectionString: string, maxConnections 
   });
   const db = createPgQueryClient(pool, drizzle(pool, { schema }), pool);
   await db.exec(POSTGRES_SCHEMA_DDL);
+  await ensurePostgresSchemaUpgrades(db);
   return db;
 }
 

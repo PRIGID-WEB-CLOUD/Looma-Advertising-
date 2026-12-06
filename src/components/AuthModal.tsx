@@ -140,6 +140,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           body: JSON.stringify({
             email: email.trim(),
             password,
+            portal: 'public',
             ...(totpRequired ? { totpCode: totpCode.trim() } : {}),
           }),
         });
@@ -149,8 +150,8 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           return;
         }
         if (res.token && res.user) {
-          if (res.user.role === 'admin') {
-            setError('Administrator accounts cannot sign in through the advertiser and publisher portal.');
+          if (res.user.role === 'admin' && !res.user.isSuperAdmin) {
+            setError('Administrator accounts cannot sign in through the advertiser and publisher portal. Only the Super Admin can sign in here.');
             return;
           }
           onAuthenticated(res.token, res.user);

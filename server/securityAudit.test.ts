@@ -12,6 +12,9 @@ import { createPublisherRouter } from './routes/publisher';
 import { createAdminRouter } from './routes/admin';
 import { createPublicAndAuthRouter } from './routes/publicAndAuth';
 import { releaseReservationInTx, reserveBudgetForRequest } from './modules/budgetReservations';
+import { ensureSuperAdminOneMillionDeposits, SUPER_ADMIN_ONE_MILLION_MICROS } from './modules/superAdminDeposit';
+import { signLoomaPayWebhookPayload } from './modules/loomaPayClient';
+import { startMockLoomaPayServer } from './modules/loomaPayTestHelper';
 import { runScheduledJob } from './jobs';
 
 async function startAuditTestServer() {
@@ -80,11 +83,12 @@ async function startAuditTestServer() {
   };
 }
 
-test('Production deposit gating prevents instant free credits via bank_transfer or unconfigured gateways', async () => {
+test('Looma Pay deposit gating rejects legacy providers and fails closed (503) when unconfigured', async () => {
   const srv = await startAuditTestServer();
-  const prevNodeEnv = process.env.NODE_ENV;
-  const prevAllowSandbox = process.env.ALLOW_SANDBOX_DEPOSITS;
-  const prevPs = process.env.PAYSTACK_SECRET_KEY;
+  const prevKey = process.env.LOOMA_PAY_SYSTEM_KEY;
+  const prevUrl = process.env.LOOMA_PAY_BASE_URL;
+  delete process.env.LOOMA_PAY_SYSTEM_KEY;
+  delete process.env.LOOMA_PAY_BASE_URL;
 
   try {
     const reg = await srv.reqJson<{ token: string; user: { id: string } }>('POST', '/api/auth/register', {
@@ -99,49 +103,45 @@ test('Production deposit gating prevents instant free credits via bank_transfer 
     assert.equal(reg.status, 201);
     const token = reg.data.token;
 
-    process.env.NODE_ENV = 'production';
-    delete process.env.ALLOW_SANDBOX_DEPOSITS;
-    process.env.PAYSTACK_SECRET_KEY = 'sk_demo_placeholder';
-
-    // Bank transfer in production must remain pending and NOT credit the wallet
-    const bankRes = await srv.reqJson<{ status: string; mode: string; depositId: string }>(
-      'POST',
-      '/api/advertiser/deposit',
-      {
+    // Legacy payment providers must be rejected with 400
+    for (const legacyProvider of ['bank_transfer', 'paystack', 'flutterwave', 'stripe']) {
+      const legacyRes = await srv.reqJson<{ error: string }>('POST', '/api/advertiser/deposit', {
         token,
-        body: { amountUsd: 5000, provider: 'bank_transfer', idempotencyKey: 'bank_prod_test_1' },
-      }
-    );
-    assert.equal(bankRes.status, 201);
-    assert.equal(bankRes.data.status, 'pending');
+        body: { amountUsd: 500, provider: legacyProvider, idempotencyKey: `legacy_${legacyProvider}_1` },
+      });
+      assert.equal(legacyRes.status, 400);
+    }
 
-    // Unconfigured Paystack in production must return 503 instead of minting sandbox balance
-    const psRes = await srv.reqJson<{ error: string }>('POST', '/api/advertiser/deposit', {
+    // Unconfigured Looma Pay must fail closed with 503 instead of minting sandbox balance
+    const lpRes = await srv.reqJson<{ error: string }>('POST', '/api/advertiser/deposit', {
       token,
-      body: { amountUsd: 5000, provider: 'paystack', idempotencyKey: 'ps_prod_test_1' },
+      body: { amountUsd: 5000, provider: 'looma_pay', idempotencyKey: 'lp_unconfigured_1' },
     });
-    assert.equal(psRes.status, 503);
+    assert.equal(lpRes.status, 503);
 
     const billing = await srv.reqJson<{ wallet: { available_micros: number } }>('GET', '/api/advertiser/billing', {
       token,
     });
     assert.equal(Number(billing.data.wallet.available_micros), 0);
   } finally {
-    if (prevNodeEnv !== undefined) process.env.NODE_ENV = prevNodeEnv;
-    else delete process.env.NODE_ENV;
-    if (prevAllowSandbox !== undefined) process.env.ALLOW_SANDBOX_DEPOSITS = prevAllowSandbox;
-    else delete process.env.ALLOW_SANDBOX_DEPOSITS;
-    if (prevPs !== undefined) process.env.PAYSTACK_SECRET_KEY = prevPs;
-    else delete process.env.PAYSTACK_SECRET_KEY;
+    if (prevKey !== undefined) process.env.LOOMA_PAY_SYSTEM_KEY = prevKey;
+    else delete process.env.LOOMA_PAY_SYSTEM_KEY;
+    if (prevUrl !== undefined) process.env.LOOMA_PAY_BASE_URL = prevUrl;
+    else delete process.env.LOOMA_PAY_BASE_URL;
     await srv.close();
   }
 });
 
-test('Payment webhook ignores non-settled event types such as charge.failed and refund.processed', async () => {
+test('Looma Pay webhook ignores non-settled events, blocks amount tampering, and settles pending deposits atomically', async () => {
   const srv = await startAuditTestServer();
-  const prevSecret = process.env.PAYSTACK_WEBHOOK_SECRET;
-  const secret = 'whsec_audit_test_secret_123';
-  process.env.PAYSTACK_WEBHOOK_SECRET = secret;
+  const mockLp = await startMockLoomaPayServer();
+  const prevSecret = process.env.LOOMA_PAY_WEBHOOK_SECRET;
+  const prevKey = process.env.LOOMA_PAY_SYSTEM_KEY;
+  const prevUrl = process.env.LOOMA_PAY_BASE_URL;
+  const secret = 'whsec_audit_looma_pay_123';
+  process.env.LOOMA_PAY_WEBHOOK_SECRET = secret;
+  process.env.LOOMA_PAY_SYSTEM_KEY = mockLp.systemKey;
+  process.env.LOOMA_PAY_BASE_URL = mockLp.baseUrl;
 
   try {
     const reg = await srv.reqJson<{ token: string; user: { id: string } }>('POST', '/api/auth/register', {
@@ -158,41 +158,65 @@ test('Payment webhook ignores non-settled event types such as charge.failed and 
       [reg.data.user.id]
     ))!;
 
-    const failedPayload = JSON.stringify({
-      eventId: 'evt_failed_001',
-      advertiserId: advRow.id,
-      amountUsd: 1000,
-      eventType: 'charge.failed',
-    });
-    const failedSig = crypto.createHmac('sha512', secret).update(failedPayload).digest('hex');
+    // Initialize a real pending Looma Pay deposit for $250
+    const dep = await srv.reqJson<{ depositId: string; providerRef: string; status: string }>(
+      'POST',
+      '/api/advertiser/deposit',
+      {
+        token: reg.data.token,
+        body: { amountUsd: 250, provider: 'looma_pay', idempotencyKey: 'dep_wh_audit_1' },
+      }
+    );
+    assert.equal(dep.status, 201);
+    assert.equal(dep.data.status, 'pending');
 
-    const failedRes = await fetch(`${srv.baseUrl}/api/webhooks/payments/paystack`, {
+    // Unhandled event type ignored without crediting wallet
+    const ignoredPayload = JSON.stringify({
+      id: 'evt_ignored_001',
+      type: 'customer.created',
+      data: { reference: dep.data.providerRef, advertiserId: advRow.id, amountMinor: 25000 },
+    });
+    const { signatureHeader: ignoredSig } = signLoomaPayWebhookPayload(ignoredPayload, secret);
+    const ignoredRes = await fetch(`${srv.baseUrl}/api/webhooks/payments/looma_pay`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-paystack-signature': failedSig },
-      body: failedPayload,
+      headers: { 'Content-Type': 'application/json', 'x-looma-signature': ignoredSig },
+      body: ignoredPayload,
     });
-    assert.equal(failedRes.status, 200);
-    const failedJson = (await failedRes.json()) as { processed: boolean; ignored: boolean };
-    assert.equal(failedJson.processed, false);
-    assert.equal(failedJson.ignored, true);
+    assert.equal(ignoredRes.status, 200);
+    const ignoredJson = (await ignoredRes.json()) as { processed: boolean; ignored: boolean };
+    assert.equal(ignoredJson.processed, false);
+    assert.equal(ignoredJson.ignored, true);
 
-    const walAfterFailed = (await srv.db.queryOne<{ available_micros: number }>(
+    // Tampered amountMinor (mismatch with $250 deposit) must return 409 and NOT credit wallet
+    const mismatchPayload = JSON.stringify({
+      id: 'evt_mismatch_001',
+      type: 'payment.succeeded',
+      data: { reference: dep.data.providerRef, amountMinor: 999999 },
+    });
+    const { signatureHeader: mismatchSig } = signLoomaPayWebhookPayload(mismatchPayload, secret);
+    const mismatchRes = await fetch(`${srv.baseUrl}/api/webhooks/payments/looma_pay`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-looma-signature': mismatchSig },
+      body: mismatchPayload,
+    });
+    assert.equal(mismatchRes.status, 409);
+
+    const walAfterMismatch = (await srv.db.queryOne<{ available_micros: number }>(
       'SELECT available_micros FROM advertiser_wallets WHERE advertiser_id = ?',
       [advRow.id]
     ))!;
-    assert.equal(Number(walAfterFailed.available_micros), 0);
+    assert.equal(Number(walAfterMismatch.available_micros), 0);
 
-    // Valid charge.success event still credits properly
+    // Valid payment.succeeded matching expected minor units settles the deposit atomically
     const okPayload = JSON.stringify({
-      eventId: 'evt_success_001',
-      advertiserId: advRow.id,
-      amountUsd: 250,
-      eventType: 'charge.success',
+      id: 'evt_success_001',
+      type: 'payment.succeeded',
+      data: { reference: dep.data.providerRef, amountMinor: 25000, currency: 'USD' },
     });
-    const okSig = crypto.createHmac('sha512', secret).update(okPayload).digest('hex');
-    const okRes = await fetch(`${srv.baseUrl}/api/webhooks/payments/paystack`, {
+    const { signatureHeader: okSig } = signLoomaPayWebhookPayload(okPayload, secret);
+    const okRes = await fetch(`${srv.baseUrl}/api/webhooks/payments/looma_pay`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-paystack-signature': okSig },
+      headers: { 'Content-Type': 'application/json', 'x-looma-signature': okSig },
       body: okPayload,
     });
     assert.equal(okRes.status, 200);
@@ -202,8 +226,13 @@ test('Payment webhook ignores non-settled event types such as charge.failed and 
     ))!;
     assert.equal(Number(walAfterOk.available_micros), 250_000_000);
   } finally {
-    if (prevSecret !== undefined) process.env.PAYSTACK_WEBHOOK_SECRET = prevSecret;
-    else delete process.env.PAYSTACK_WEBHOOK_SECRET;
+    if (prevSecret !== undefined) process.env.LOOMA_PAY_WEBHOOK_SECRET = prevSecret;
+    else delete process.env.LOOMA_PAY_WEBHOOK_SECRET;
+    if (prevKey !== undefined) process.env.LOOMA_PAY_SYSTEM_KEY = prevKey;
+    else delete process.env.LOOMA_PAY_SYSTEM_KEY;
+    if (prevUrl !== undefined) process.env.LOOMA_PAY_BASE_URL = prevUrl;
+    else delete process.env.LOOMA_PAY_BASE_URL;
+    await mockLp.close();
     await srv.close();
   }
 });
@@ -373,6 +402,11 @@ test('Approved campaigns require re-moderation on creative/destination edits whi
 
 test('Unauthenticated click sandboxMode cannot bypass HeadlessChrome bot detection', async () => {
   const srv = await startAuditTestServer();
+  const mockLp = await startMockLoomaPayServer({ autoMarkPaid: true });
+  const prevKey = process.env.LOOMA_PAY_SYSTEM_KEY;
+  const prevUrl = process.env.LOOMA_PAY_BASE_URL;
+  process.env.LOOMA_PAY_SYSTEM_KEY = mockLp.systemKey;
+  process.env.LOOMA_PAY_BASE_URL = mockLp.baseUrl;
   try {
     const advReg = await srv.reqJson<{ token: string }>('POST', '/api/auth/register', {
       body: {
@@ -384,10 +418,15 @@ test('Unauthenticated click sandboxMode cannot bypass HeadlessChrome bot detecti
       },
     });
     const advToken = advReg.data.token;
-    await srv.reqJson('POST', '/api/advertiser/deposit', {
+    const dep = await srv.reqJson<{ depositId: string }>('POST', '/api/advertiser/deposit', {
       token: advToken,
-      body: { amountUsd: 500, provider: 'paystack', idempotencyKey: 'dep_click_bot_1' },
+      body: { amountUsd: 500, provider: 'looma_pay', idempotencyKey: 'dep_click_bot_1' },
     });
+    assert.equal(dep.status, 201);
+    const ver = await srv.reqJson('POST', `/api/advertiser/deposits/${dep.data.depositId}/verify`, {
+      token: advToken,
+    });
+    assert.equal(ver.status, 200);
 
     const camp = await srv.reqJson<{ campaignId: string }>('POST', '/api/advertiser/campaigns', {
       token: advToken,
@@ -453,12 +492,22 @@ test('Unauthenticated click sandboxMode cannot bypass HeadlessChrome bot detecti
     assert.equal(botClick.data.invalidReason, 'automated_bot_user_agent');
     assert.equal(botClick.data.billedMicros, 0);
   } finally {
+    if (prevKey !== undefined) process.env.LOOMA_PAY_SYSTEM_KEY = prevKey;
+    else delete process.env.LOOMA_PAY_SYSTEM_KEY;
+    if (prevUrl !== undefined) process.env.LOOMA_PAY_BASE_URL = prevUrl;
+    else delete process.env.LOOMA_PAY_BASE_URL;
+    await mockLp.close();
     await srv.close();
   }
 });
 
 test('Atomic wallet operations prevent refund overdraw, duplicate withdrawal payouts, duplicate IVT clawbacks, and double reservation release', async () => {
   const srv = await startAuditTestServer();
+  const mockLp = await startMockLoomaPayServer({ autoMarkPaid: true });
+  const prevKey = process.env.LOOMA_PAY_SYSTEM_KEY;
+  const prevUrl = process.env.LOOMA_PAY_BASE_URL;
+  process.env.LOOMA_PAY_SYSTEM_KEY = mockLp.systemKey;
+  process.env.LOOMA_PAY_BASE_URL = mockLp.baseUrl;
   try {
     const advReg = await srv.reqJson<{ token: string; user: { id: string } }>('POST', '/api/auth/register', {
       body: {
@@ -475,10 +524,15 @@ test('Atomic wallet operations prevent refund overdraw, duplicate withdrawal pay
       [advReg.data.user.id]
     ))!;
 
-    await srv.reqJson('POST', '/api/advertiser/deposit', {
+    const dep = await srv.reqJson<{ depositId: string }>('POST', '/api/advertiser/deposit', {
       token: advToken,
-      body: { amountUsd: 100, provider: 'paystack', idempotencyKey: 'dep_atomic_1' },
+      body: { amountUsd: 100, provider: 'looma_pay', idempotencyKey: 'dep_atomic_1' },
     });
+    assert.equal(dep.status, 201);
+    const ver = await srv.reqJson('POST', `/api/advertiser/deposits/${dep.data.depositId}/verify`, {
+      token: advToken,
+    });
+    assert.equal(ver.status, 200);
 
     // Two concurrent $80 refunds against a $100 wallet: only one may succeed
     const [r1, r2] = await Promise.all([
@@ -554,7 +608,7 @@ test('Atomic wallet operations prevent refund overdraw, duplicate withdrawal pay
     );
     await srv.reqJson('PATCH', '/api/publisher/payout-method', {
       token: pubToken,
-      body: { payoutMethodType: 'bank_transfer', payoutDestination: 'ACCT-99887766' },
+      body: { payoutMethodType: 'looma_pay', payoutDestination: 'LP-ACCT-99887766' },
     });
 
     const wdr = await srv.reqJson<{ withdrawalId: string }>('POST', '/api/publisher/withdraw', {
@@ -613,6 +667,11 @@ test('Atomic wallet operations prevent refund overdraw, duplicate withdrawal pay
     const rem = await srv.db.queryOne<{ cnt: number }>('SELECT COUNT(*) AS cnt FROM revoked_tokens');
     assert.equal(Number(rem?.cnt ?? 0), 0);
   } finally {
+    if (prevKey !== undefined) process.env.LOOMA_PAY_SYSTEM_KEY = prevKey;
+    else delete process.env.LOOMA_PAY_SYSTEM_KEY;
+    if (prevUrl !== undefined) process.env.LOOMA_PAY_BASE_URL = prevUrl;
+    else delete process.env.LOOMA_PAY_BASE_URL;
+    await mockLp.close();
     await srv.close();
   }
 });
@@ -623,4 +682,201 @@ test('Publisher SDK parses cleanly and guards destinationUrl scheme', async () =
   assert.doesNotThrow(() => new Function(sdk));
   assert.match(sdk, /\^https\?:\\\/\\\//i);
   assert.match(sdk, /ev\.preventDefault\(\)/);
+});
+
+test('Only Super Admin (usr_admin_1) can sign in through the advertiser/publisher portal; other admins are rejected', async () => {
+  const srv = await startAuditTestServer();
+  try {
+    // Secondary administrator cannot sign in through portal=public
+    const regularAdminPortal = await srv.reqJson<{ error: string }>('POST', '/api/auth/login', {
+      body: { email: 'audit-admin@looma.test', password: 'AuditAdminPass!2026', portal: 'public' },
+    });
+    assert.equal(regularAdminPortal.status, 403);
+    assert.match(regularAdminPortal.data.error, /Super Admin/i);
+
+    // Secondary administrator can still sign in to Admin Console (without portal=public)
+    const regularAdminConsole = await srv.reqJson<{ token: string; user: { role: string; isSuperAdmin?: boolean } }>(
+      'POST',
+      '/api/auth/login',
+      { body: { email: 'audit-admin@looma.test', password: 'AuditAdminPass!2026' } }
+    );
+    assert.equal(regularAdminConsole.status, 200);
+    assert.equal(regularAdminConsole.data.user.role, 'admin');
+    assert.equal(regularAdminConsole.data.user.isSuperAdmin, false);
+
+    // Super Admin (usr_admin_1) can sign in through portal=public and gets Advertiser & Publisher portal profiles
+    await srv.db.execute(
+      `UPDATE users SET password_hash = ? WHERE id = 'usr_admin_1'`,
+      [hashPassword('SuperAdminPass!2026')]
+    );
+    const superAdminPortal = await srv.reqJson<{
+      token: string;
+      user: { id: string; role: string; isSuperAdmin?: boolean };
+    }>('POST', '/api/auth/login', {
+      body: { email: 'prigidwebcloud@gmail.com', password: 'SuperAdminPass!2026', portal: 'public' },
+    });
+    assert.equal(superAdminPortal.status, 200);
+    assert.equal(superAdminPortal.data.user.id, 'usr_admin_1');
+    assert.equal(superAdminPortal.data.user.role, 'admin');
+    assert.equal(superAdminPortal.data.user.isSuperAdmin, true);
+
+    const accRes = await srv.reqJson<{ profile: { role: string; isSuperAdmin: boolean } }>(
+      'GET',
+      '/api/auth/account',
+      { token: superAdminPortal.data.token }
+    );
+    assert.equal(accRes.status, 200);
+    assert.equal(accRes.data.profile.isSuperAdmin, true);
+
+    const advOverview = await srv.reqJson<{ account: { id: string } }>('GET', '/api/advertiser/overview', {
+      token: superAdminPortal.data.token,
+    });
+    assert.equal(advOverview.status, 200);
+    assert.equal(advOverview.data.account.id, 'adv_super_admin');
+
+    const pubOverview = await srv.reqJson<{ account: { id: string } }>('GET', '/api/publisher/overview', {
+      token: superAdminPortal.data.token,
+    });
+    assert.equal(pubOverview.status, 200);
+    assert.equal(pubOverview.data.account.id, 'pub_super_admin');
+  } finally {
+    await srv.close();
+  }
+});
+
+test('Super Admin gets idempotent Advertiser and Publisher accounts & wallets under concurrent requests and non-usr_admin_1 IDs', async () => {
+  const srv = await startAuditTestServer();
+  try {
+    // 1) Simulate Super Admin user row having a different ID than usr_admin_1 while holding prigidwebcloud@gmail.com,
+    //    AND keep adv_super_admin/pub_super_admin already occupied by another account to exercise primary-key collision fallback.
+    const adminRole = (await srv.db.queryOne<{ id: string }>("SELECT id FROM roles WHERE name = 'admin'"))!;
+    await srv.db.execute("UPDATE users SET email = 'legacy-admin@looma.test' WHERE id = 'usr_admin_1'");
+    await srv.db.execute(
+      `INSERT INTO advertiser_accounts (id, user_id, company_name, country, currency, verification_status, account_status, billing_email)
+       VALUES ('adv_super_admin', 'usr_admin_1', 'Occupied Legacy', 'US', 'USD', 'verified', 'active', 'legacy-admin@looma.test')
+       ON CONFLICT DO NOTHING`
+    );
+    await srv.db.execute(
+      `INSERT INTO publisher_accounts (id, user_id, organization_name, publisher_type, country, currency, approval_status, traffic_quality_score)
+       VALUES ('pub_super_admin', 'usr_admin_1', 'Occupied Legacy Media', 'third_party', 'US', 'USD', 'approved', 99)
+       ON CONFLICT DO NOTHING`
+    );
+    await srv.db.execute(
+      `INSERT INTO users (id, email, password_hash, full_name, role_id, status, email_verified)
+       VALUES ('usr_custom_super_admin', 'prigidwebcloud@gmail.com', ?, 'Super Admin', ?, 'active', 1)`,
+      [hashPassword('SuperAdminPass!2026'), adminRole.id]
+    );
+
+    const loginRes = await srv.reqJson<{
+      token: string;
+      user: { id: string; role: string; isSuperAdmin?: boolean };
+    }>('POST', '/api/auth/login', {
+      body: { email: 'prigidwebcloud@gmail.com', password: 'SuperAdminPass!2026', portal: 'public' },
+    });
+    assert.equal(loginRes.status, 200);
+    assert.equal(loginRes.data.user.isSuperAdmin, true);
+    const token = loginRes.data.token;
+
+    // Simulate accounts existing without wallets and verify concurrent workspace mount calls auto-repair & return 200
+    await srv.db.execute('DELETE FROM advertiser_wallets WHERE advertiser_id IN (SELECT id FROM advertiser_accounts WHERE user_id = ?)', [
+      'usr_custom_super_admin',
+    ]);
+    await srv.db.execute('DELETE FROM publisher_wallets WHERE publisher_id IN (SELECT id FROM publisher_accounts WHERE user_id = ?)', [
+      'usr_custom_super_admin',
+    ]);
+
+    const concurrentReads = await Promise.all([
+      srv.reqJson('GET', '/api/advertiser/overview', { token }),
+      srv.reqJson('GET', '/api/advertiser/campaigns', { token }),
+      srv.reqJson('GET', '/api/advertiser/reporting?days=30', { token }),
+      srv.reqJson('GET', '/api/advertiser/billing', { token }),
+      srv.reqJson('GET', '/api/advertiser/media', { token }),
+      srv.reqJson('GET', '/api/advertiser/appeals', { token }),
+      srv.reqJson('GET', '/api/publisher/overview', { token }),
+      srv.reqJson('GET', '/api/publisher/properties', { token }),
+      srv.reqJson('GET', '/api/publisher/placements', { token }),
+      srv.reqJson('GET', '/api/publisher/earnings', { token }),
+      srv.reqJson('GET', '/api/advertiser/overview?advertiserId=', { token }),
+      srv.reqJson('GET', '/api/publisher/overview?publisherId=', { token }),
+    ]);
+    for (const res of concurrentReads) {
+      assert.equal(res.status, 200);
+    }
+
+    // Super Admin can create a campaign, a publisher property, and an ad placement
+    const campRes = await srv.reqJson<{ campaignId: string }>('POST', '/api/advertiser/campaigns', {
+      token,
+      body: {
+        name: 'Super Admin House Ad',
+        objective: 'brand_awareness',
+        pricingModel: 'CPC',
+        startDate: '2025-01-01',
+        endDate: '2029-12-31',
+        dailyBudgetUsd: 50,
+        totalBudgetUsd: 250,
+        maxBidUsd: 0.75,
+        format: 'native',
+        title: 'Looma Creators',
+        description: 'Grow your audience across Looma.',
+        destinationUrl: 'https://looma.example.com/creators',
+        ctaText: 'Explore',
+      },
+    });
+    assert.equal(campRes.status, 201);
+
+    const propRes = await srv.reqJson<{ propertyId: string }>('POST', '/api/publisher/properties', {
+      token,
+      body: {
+        propertyType: 'website',
+        name: 'Super Admin Blog',
+        domainOrBundle: 'blog.looma.example.com',
+        category: 'technology',
+        language: 'en',
+        monthlyPageviews: 50000,
+        verificationMethod: 'dns_txt',
+      },
+    });
+    assert.equal(propRes.status, 201);
+
+    const plcRes = await srv.reqJson<{ placementId: string }>('POST', '/api/publisher/placements', {
+      token,
+      body: {
+        propertyId: propRes.data.propertyId,
+        name: 'Feed Top Slot',
+        format: 'native',
+        dimensions: 'responsive',
+        floorCpmUsd: 1.5,
+      },
+    });
+    assert.equal(plcRes.status, 201);
+
+    // Super Admin $1,000,000 deposit populates both Advertiser billing and Publisher earnings APIs
+    await ensureSuperAdminOneMillionDeposits(srv.db);
+    const [advBilling, pubEarnings] = await Promise.all([
+      srv.reqJson<{ wallet: { available_micros: number }; deposits: Array<{ amount_micros: number }>; invoices: Array<{ amount_micros: number }> }>(
+        'GET',
+        '/api/advertiser/billing',
+        { token }
+      ),
+      srv.reqJson<{ wallet: { available_micros: number } }>('GET', '/api/publisher/earnings', { token }),
+    ]);
+    assert.equal(advBilling.status, 200);
+    assert.equal(Number(advBilling.data.wallet.available_micros), SUPER_ADMIN_ONE_MILLION_MICROS);
+    assert.ok(advBilling.data.deposits.some((d) => Number(d.amount_micros) === SUPER_ADMIN_ONE_MILLION_MICROS));
+    assert.ok(advBilling.data.invoices.some((i) => Number(i.amount_micros) === SUPER_ADMIN_ONE_MILLION_MICROS));
+    assert.equal(pubEarnings.status, 200);
+    assert.equal(Number(pubEarnings.data.wallet.available_micros), SUPER_ADMIN_ONE_MILLION_MICROS);
+
+    // Secondary regular admin must still NOT auto-provision its own advertiser/publisher accounts
+    const regularAdminConsole = await srv.reqJson<{ token: string }>('POST', '/api/auth/login', {
+      body: { email: 'audit-admin@looma.test', password: 'AuditAdminPass!2026' },
+    });
+    assert.equal(regularAdminConsole.status, 200);
+    const regularAdvOverview = await srv.reqJson('GET', '/api/advertiser/overview', {
+      token: regularAdminConsole.data.token,
+    });
+    assert.equal(regularAdvOverview.status, 404);
+  } finally {
+    await srv.close();
+  }
 });

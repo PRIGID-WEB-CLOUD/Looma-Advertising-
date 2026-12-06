@@ -107,7 +107,7 @@ CREATE TABLE IF NOT EXISTS publisher_accounts (
   approval_status TEXT NOT NULL DEFAULT 'pending',
   traffic_quality_score INTEGER NOT NULL DEFAULT 95,
   custom_revenue_share_bps INTEGER,
-  payout_method_type TEXT NOT NULL DEFAULT 'bank_transfer',
+  payout_method_type TEXT NOT NULL DEFAULT 'looma_pay',
   payout_destination TEXT NOT NULL DEFAULT '',
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -144,7 +144,7 @@ CREATE TABLE IF NOT EXISTS campaigns (
   objective TEXT NOT NULL,
   pricing_model TEXT NOT NULL CHECK (pricing_model IN ('CPM', 'CPC', 'CPA', 'CPI', 'CPV', 'FIXED')),
   bidding_strategy TEXT NOT NULL DEFAULT 'manual',
-  status TEXT NOT NULL DEFAULT 'pending_review' CHECK (status IN ('draft', 'pending_review', 'active', 'paused', 'rejected', 'archived', 'suspended')),
+  status TEXT NOT NULL DEFAULT 'pending_review' CHECK (status IN ('draft', 'pending_review', 'pending', 'active', 'paused', 'finished', 'rejected', 'archived', 'suspended')),
   moderation_status TEXT NOT NULL DEFAULT 'pending' CHECK (moderation_status IN ('pending', 'approved', 'rejected', 'suspended')),
   start_date TEXT NOT NULL,
   end_date TEXT NOT NULL,
@@ -405,7 +405,7 @@ CREATE TABLE IF NOT EXISTS looma_sso_nonces (
 CREATE TABLE IF NOT EXISTS deposits (
   id TEXT PRIMARY KEY,
   advertiser_id TEXT NOT NULL REFERENCES advertiser_accounts(id),
-  provider TEXT NOT NULL CHECK (provider IN ('paystack', 'flutterwave', 'stripe', 'bank_transfer')),
+  provider TEXT NOT NULL CHECK (provider IN ('looma_pay', 'bank_transfer', 'paystack', 'flutterwave', 'stripe')),
   provider_ref TEXT NOT NULL,
   idempotency_key TEXT NOT NULL UNIQUE,
   amount_micros BIGINT NOT NULL CHECK (amount_micros > 0),

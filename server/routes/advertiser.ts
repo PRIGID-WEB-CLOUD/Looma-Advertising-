@@ -1,16 +1,28 @@
 import crypto from 'node:crypto';
 import { createAppRouter, type AppRouter, type Response } from '../http/router';
-import { AuthenticatedRequest, createAuthMiddleware, requireRole } from '../auth';
+import { AuthenticatedRequest, createAuthMiddleware, isSuperAdminAuth, requireRole } from '../auth';
 import { withTransaction, type DbClient } from '../db/postgres';
 import { createLocalMediaStorage, type MediaStorage } from '../storage/mediaStorage';
 import {
   ALLOWED_MEDIA_MIMES,
-  initializeProviderDeposit,
   queueTransactionalEmail,
   scanProhibitedContent,
   validateMediaMagicBytes,
 } from '../security';
+import {
+  createLoomaPayCheckout,
+  getLoomaPayPaymentStatus,
+  LoomaPayConfigError,
+  LoomaPayUpstreamError,
+  refundLoomaPayPayment,
+  settleLoomaPayDeposit,
+  usdToMinorUnits,
+  type LoomaPayFetcher,
+} from '../modules/loomaPayClient';
 import { releaseReservationInTx } from '../modules/budgetReservations';
+import { minRequiredReserveForCampaign, syncFinishedCampaigns, syncSingleCampaignCompletionInTx } from '../modules/campaignLifecycle';
+import { getFeatureFlags } from '../modules/featureFlags';
+import { ensureSuperAdminAdvertiserAccount } from '../modules/superAdminAccounts';
 import {
   ALLOWED_AD_FORMATS,
   ALLOWED_BIDDING_STRATEGIES,
@@ -33,15 +45,54 @@ import {
 
 const MAX_UPLOAD_BYTES = 10 * 1024 * 1024; // 10 MB
 
-export function createAdvertiserRouter(db: DbClient, mediaStorage?: MediaStorage): AppRouter {
+function resolvePublicOrigin(req: AuthenticatedRequest): string {
+  const configured = process.env.PUBLIC_APP_URL?.trim();
+  if (configured) {
+    try {
+      const parsed = new URL(configured);
+      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+        return parsed.origin;
+      }
+    } catch {
+      // ignore invalid configured origin
+    }
+  }
+  const host = (req.header('x-forwarded-host') || req.header('host') || '').split(',')[0].trim();
+  const protoHeader = (req.header('x-forwarded-proto') || '').split(',')[0].trim().toLowerCase();
+  const proto = protoHeader === 'http' || protoHeader === 'https'
+    ? protoHeader
+    : host.startsWith('localhost') || host.startsWith('127.0.0.1')
+      ? 'http'
+      : 'https';
+  if (host) {
+    return `${proto}://${host}`;
+  }
+  return 'https://looma-ads.prigidcollection.workers.dev';
+}
+
+export function createAdvertiserRouter(
+  db: DbClient,
+  mediaStorage?: MediaStorage,
+  loomaPayBinding?: LoomaPayFetcher
+): AppRouter {
   const storage = mediaStorage ?? createLocalMediaStorage();
   const router = createAppRouter();
   const requireAuth = createAuthMiddleware(db);
   router.use(requireAuth, requireRole('advertiser', 'admin'));
 
   async function resolveAdvertiserId(req: AuthenticatedRequest): Promise<string | null> {
-    if (req.auth?.role === 'admin' && typeof req.query.advertiserId === 'string') {
-      return req.query.advertiserId;
+    if (
+      req.auth?.role === 'admin' &&
+      typeof req.query.advertiserId === 'string' &&
+      req.query.advertiserId.trim().length > 0
+    ) {
+      return req.query.advertiserId.trim();
+    }
+    if (isSuperAdminAuth(req.auth)) {
+      return ensureSuperAdminAdvertiserAccount(db, {
+        userId: req.auth!.userId,
+        email: req.auth!.email,
+      });
     }
     const row = await db.queryOne<{ id: string }>(
       'SELECT id FROM advertiser_accounts WHERE user_id = ?',
@@ -148,6 +199,7 @@ export function createAdvertiserRouter(db: DbClient, mediaStorage?: MediaStorage
       return;
     }
 
+    await syncFinishedCampaigns(db);
     const account = await db.queryOne('SELECT * FROM advertiser_accounts WHERE id = ?', [advertiserId]);
     const wallet = await db.queryOne('SELECT * FROM advertiser_wallets WHERE advertiser_id = ?', [advertiserId]);
 
@@ -206,6 +258,7 @@ export function createAdvertiserRouter(db: DbClient, mediaStorage?: MediaStorage
       return;
     }
 
+    await syncFinishedCampaigns(db);
     const campaigns = await db.query(
       `SELECT c.*, b.daily_budget_micros, b.total_budget_micros, b.spent_today_micros, b.spent_total_micros,
               b.max_bid_micros, b.pacing_mode,
@@ -318,12 +371,35 @@ export function createAdvertiserRouter(db: DbClient, mediaStorage?: MediaStorage
     const totalMicros = Math.round(totalBudgetUsd * 1_000_000);
     const bidMicros = Math.round(maxBidUsd * 1_000_000);
 
+    const flags = await getFeatureFlags(db);
+    const advAccount = await db.queryOne<{ account_status: string }>(
+      'SELECT account_status FROM advertiser_accounts WHERE id = ?',
+      [advertiserId]
+    );
+    const walletRow = await db.queryOne<{ available_micros: number }>(
+      'SELECT available_micros FROM advertiser_wallets WHERE advertiser_id = ?',
+      [advertiserId]
+    );
+    const todayUtc = new Date().toISOString().slice(0, 10);
+    const minRequired = minRequiredReserveForCampaign(pricingModel, bidMicros);
+    const autoApproved = Boolean(
+      flags.auto_approve_funded_campaigns &&
+        violations.length === 0 &&
+        advAccount?.account_status === 'active' &&
+        String(endDate) >= todayUtc &&
+        Number(walletRow?.available_micros ?? 0) >= minRequired
+    );
+
+    const initialStatus = autoApproved ? 'active' : 'pending_review';
+    const initialModerationStatus = autoApproved ? 'approved' : 'pending';
+    const initialCreativeApproval = autoApproved ? 'approved' : 'pending';
+
     const campaignId = `cmp_${crypto.randomUUID().slice(0, 10)}`;
 
     await withTransaction(db, async (tx) => {
       await tx.execute(
         `INSERT INTO campaigns (id, advertiser_id, name, objective, pricing_model, bidding_strategy, status, moderation_status, start_date, end_date)
-         VALUES (?, ?, ?, ?, ?, ?, 'pending_review', 'pending', ?, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           campaignId,
           advertiserId,
@@ -331,6 +407,8 @@ export function createAdvertiserRouter(db: DbClient, mediaStorage?: MediaStorage
           String(objective),
           String(pricingModel),
           String(biddingStrategy),
+          initialStatus,
+          initialModerationStatus,
           String(startDate),
           String(endDate),
         ]
@@ -377,7 +455,7 @@ export function createAdvertiserRouter(db: DbClient, mediaStorage?: MediaStorage
       const creativeId = `crt_${crypto.randomUUID().slice(0, 10)}`;
       await tx.execute(
         `INSERT INTO ad_creatives (id, advertisement_id, title, description, media_url, destination_url, cta_text, tracking_params, dimensions, approval_status)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           creativeId,
           adId,
@@ -388,10 +466,22 @@ export function createAdvertiserRouter(db: DbClient, mediaStorage?: MediaStorage
           ctaText,
           trackingParams,
           resolvedDimensions,
+          initialCreativeApproval,
         ]
       );
 
-      if (violations.length > 0) {
+      if (autoApproved) {
+        await tx.execute(
+          `INSERT INTO moderation_reviews (id, target_type, target_id, reviewer_id, decision, reason)
+           VALUES (?, 'campaign', ?, ?, 'approved', ?)`,
+          [
+            `mod_${crypto.randomUUID().slice(0, 10)}`,
+            campaignId,
+            req.auth!.userId,
+            'Auto-approved on creation: prepaid wallet funded and policy scan passed',
+          ]
+        );
+      } else if (violations.length > 0) {
         await tx.execute(
           `INSERT INTO moderation_reviews (id, target_type, target_id, reviewer_id, decision, reason)
            VALUES (?, 'campaign', ?, ?, 'policy_flagged', ?)`,
@@ -407,7 +497,7 @@ export function createAdvertiserRouter(db: DbClient, mediaStorage?: MediaStorage
       return creativeId;
     });
 
-    res.status(201).json({ campaignId, status: 'pending_review', reviewFlags: violations });
+    res.status(201).json({ campaignId, status: initialStatus, autoApproved, reviewFlags: violations });
   });
 
   // GET /api/advertiser/media
@@ -589,6 +679,7 @@ export function createAdvertiserRouter(db: DbClient, mediaStorage?: MediaStorage
       return;
     }
 
+    await syncFinishedCampaigns(db);
     const campaign = await db.queryOne(
       `SELECT c.*, b.daily_budget_micros, b.total_budget_micros, b.spent_today_micros, b.spent_total_micros,
               b.max_bid_micros, b.pacing_mode,
@@ -634,9 +725,11 @@ export function createAdvertiserRouter(db: DbClient, mediaStorage?: MediaStorage
       end_date: string;
       daily_budget_micros: number;
       total_budget_micros: number;
+      spent_total_micros: number;
+      max_bid_micros: number;
     }>(
       `SELECT c.id, c.moderation_status, c.status, c.pricing_model, c.start_date, c.end_date,
-              b.daily_budget_micros, b.total_budget_micros
+              b.daily_budget_micros, b.total_budget_micros, b.spent_total_micros, b.max_bid_micros
        FROM campaigns c
        JOIN campaign_budgets b ON b.campaign_id = c.id
        WHERE c.id = ? AND c.advertiser_id = ?`,
@@ -787,6 +880,23 @@ export function createAdvertiserRouter(db: DbClient, mediaStorage?: MediaStorage
         } else {
           validatedTargeting = tVal.value;
         }
+      }
+    }
+
+    const effectiveBidMicros =
+      maxBidUsd !== undefined && !fieldErrors.maxBidUsd
+        ? Math.round(Number(maxBidUsd) * 1_000_000)
+        : Number(existing.max_bid_micros);
+    const effectiveTotalMicros = Math.round(nextTotalUsd * 1_000_000);
+    const remainingBudgetMicros = effectiveTotalMicros - Number(existing.spent_total_micros);
+    const minRequiredReserve = minRequiredReserveForCampaign(effectivePricing, effectiveBidMicros);
+    const todayUtc = new Date().toISOString().slice(0, 10);
+
+    if (status === 'active' && !fieldErrors.status) {
+      if (effectiveEnd < todayUtc) {
+        fieldErrors.endDate = 'Extend the campaign end date to today or later before activating.';
+      } else if (remainingBudgetMicros < minRequiredReserve) {
+        fieldErrors.totalBudgetUsd = 'Increase the total budget above spent funds before activating.';
       }
     }
 
@@ -1055,6 +1165,18 @@ export function createAdvertiserRouter(db: DbClient, mediaStorage?: MediaStorage
           ]
         );
       }
+      if (
+        !remoderationRequired &&
+        !status &&
+        existing.status === 'finished' &&
+        existing.moderation_status === 'approved' &&
+        effectiveEnd >= todayUtc &&
+        remainingBudgetMicros >= minRequiredReserve
+      ) {
+        await tx.execute("UPDATE campaigns SET status = 'active', updated_at = ? WHERE id = ?", [nowIso, existing.id]);
+      }
+
+      await syncSingleCampaignCompletionInTx(tx, existing.id, nowIso);
     });
 
     res.json({ updated: true, id: existing.id, reviewFlags, remoderationRequired });
@@ -1403,7 +1525,7 @@ export function createAdvertiserRouter(db: DbClient, mediaStorage?: MediaStorage
     res.json(outcome);
   });
 
-  // POST /api/advertiser/deposit (Live Paystack/Flutterwave/Stripe checkout when secrets exist, verified sandbox fallback)
+  // POST /api/advertiser/deposit (System-to-system Looma Pay checkout initialization)
   router.post('/deposit', async (req: AuthenticatedRequest, res: Response) => {
     const advertiserId = await resolveAdvertiserId(req);
     if (!advertiserId) {
@@ -1419,6 +1541,7 @@ export function createAdvertiserRouter(db: DbClient, mediaStorage?: MediaStorage
     const { amountUsd: parsedAmount, provider, idempotencyKey } = depValidation.value;
 
     const amountMicros = Math.round(parsedAmount * 1_000_000);
+    const amountMinor = usdToMinorUnits(parsedAmount);
     const idem = idempotencyKey || `dep_${crypto.randomUUID()}`;
 
     const existing = await db.queryOne<{
@@ -1435,6 +1558,7 @@ export function createAdvertiserRouter(db: DbClient, mediaStorage?: MediaStorage
       }
       res.status(200).json({
         duplicate: true,
+        provider: 'looma_pay',
         depositId: existing.id,
         providerRef: existing.provider_ref,
         amountMicros: existing.amount_micros,
@@ -1448,141 +1572,177 @@ export function createAdvertiserRouter(db: DbClient, mediaStorage?: MediaStorage
       [advertiserId]
     );
     const depositId = `dep_${crypto.randomUUID().slice(0, 10)}`;
+    const appOrigin = resolvePublicOrigin(req);
+    const callbackUrl = `${appOrigin}/?loomaPayRef=${encodeURIComponent(depositId)}&loomaPayStatus=return`;
+    const cancelUrl = `${appOrigin}/?loomaPayRef=${encodeURIComponent(depositId)}&loomaPayStatus=cancelled`;
 
     let checkout;
     try {
-      checkout = await initializeProviderDeposit({
-        provider: provider as 'paystack' | 'flutterwave' | 'stripe' | 'bank_transfer',
-        amountUsd: parsedAmount,
-        email: advAccount?.billing_email || req.auth!.email,
-        reference: depositId,
-      });
-    } catch (err) {
-      res.status(502).json({
-        error: err instanceof Error ? err.message : 'Payment gateway initialization failed',
-      });
-      return;
-    }
-
-    const sandboxDepositsAllowed =
-      process.env.ALLOW_SANDBOX_DEPOSITS === 'true' ||
-      (process.env.ALLOW_SANDBOX_DEPOSITS !== 'false' &&
-        process.env.NODE_ENV !== 'production' &&
-        process.env.LOOMA_RUNTIME !== 'cloudflare-worker');
-
-    if (checkout.mode === 'live') {
-      await db.execute(
-        `INSERT INTO deposits (id, advertiser_id, provider, provider_ref, idempotency_key, amount_micros, currency, status)
-         VALUES (?, ?, ?, ?, ?, ?, 'USD', 'pending')`,
-        [depositId, advertiserId, provider, checkout.providerRef, idem, amountMicros]
+      checkout = await createLoomaPayCheckout(
+        {
+          reference: depositId,
+          amountMinor,
+          currency: 'USD',
+          email: advAccount?.billing_email || req.auth!.email,
+          callbackUrl,
+          cancelUrl,
+          description: 'Looma Advertising Prepaid Wallet Deposit',
+          metadata: {
+            advertiserId,
+            depositId,
+            idempotencyKey: idem,
+          },
+        },
+        { serviceBinding: loomaPayBinding }
       );
-
-      res.status(201).json({
-        duplicate: false,
-        mode: 'live',
-        status: 'pending',
-        depositId,
-        providerRef: checkout.providerRef,
-        checkoutUrl: checkout.checkoutUrl,
-      });
-      return;
-    }
-
-    if (!sandboxDepositsAllowed) {
-      if (provider === 'bank_transfer') {
-        await db.execute(
-          `INSERT INTO deposits (id, advertiser_id, provider, provider_ref, idempotency_key, amount_micros, currency, status)
-           VALUES (?, ?, ?, ?, ?, ?, 'USD', 'pending')`,
-          [depositId, advertiserId, provider, checkout.providerRef, idem, amountMicros]
-        );
-
-        res.status(201).json({
-          duplicate: false,
-          mode: 'live',
-          status: 'pending',
-          depositId,
-          providerRef: checkout.providerRef,
-          detail: 'Bank transfer deposit recorded as pending reconciliation. Wallet will be credited once settlement is confirmed.',
-        });
+    } catch (err) {
+      if (err instanceof LoomaPayConfigError) {
+        res.status(503).json({ error: err.message });
         return;
       }
-
-      res.status(503).json({
-        error: `Live payment gateway credentials are not configured for ${provider}. Instant sandbox credits are disabled in production.`,
+      res.status(err instanceof LoomaPayUpstreamError ? 502 : 502).json({
+        error: err instanceof Error ? err.message : 'Looma Pay checkout initialization failed',
       });
       return;
     }
 
-    const result = await withTransaction(db, async (tx) => {
-      const wallet = (await tx.queryOne<{ id: string }>(
-        'SELECT id FROM advertiser_wallets WHERE advertiser_id = ?',
+    await db.execute(
+      `INSERT INTO deposits (id, advertiser_id, provider, provider_ref, idempotency_key, amount_micros, currency, status)
+       VALUES (?, ?, ?, ?, ?, ?, 'USD', 'pending')`,
+      [depositId, advertiserId, provider, checkout.reference, idem, amountMicros]
+    );
+
+    res.status(201).json({
+      duplicate: false,
+      provider: 'looma_pay',
+      status: 'pending',
+      depositId,
+      providerRef: checkout.reference,
+      sessionId: checkout.sessionId ?? null,
+      checkoutUrl: checkout.checkoutUrl,
+    });
+  });
+
+  // POST /api/advertiser/deposits/:id/verify (Server-to-server Looma Pay status verification & atomic settlement)
+  router.post('/deposits/:id/verify', async (req: AuthenticatedRequest, res: Response) => {
+    const advertiserId = await resolveAdvertiserId(req);
+    if (!advertiserId) {
+      res.status(404).json({ error: 'Advertiser account not found' });
+      return;
+    }
+
+    const refOrId = String(req.params.id || '').trim();
+    if (!refOrId) {
+      res.status(400).json({ error: 'Deposit ID or reference is required' });
+      return;
+    }
+
+    const dep = await db.queryOne<{
+      id: string;
+      advertiser_id: string;
+      provider: string;
+      provider_ref: string;
+      amount_micros: number;
+      status: string;
+    }>(
+      'SELECT id, advertiser_id, provider, provider_ref, amount_micros, status FROM deposits WHERE (id = ? OR provider_ref = ?) AND advertiser_id = ?',
+      [refOrId, refOrId, advertiserId]
+    );
+
+    if (!dep) {
+      res.status(404).json({ error: 'Deposit not found' });
+      return;
+    }
+
+    if (dep.status === 'completed') {
+      const wallet = await db.queryOne<{ available_micros: number }>(
+        'SELECT available_micros FROM advertiser_wallets WHERE advertiser_id = ?',
         [advertiserId]
-      ))!;
-
-      await tx.execute(
-        `INSERT INTO deposits (id, advertiser_id, provider, provider_ref, idempotency_key, amount_micros, currency, status)
-         VALUES (?, ?, ?, ?, ?, ?, 'USD', 'completed')`,
-        [depositId, advertiserId, provider, checkout.providerRef, idem, amountMicros]
       );
-
-      await tx.execute(
-        `UPDATE advertiser_wallets
-         SET available_micros = available_micros + ?, lifetime_deposited_micros = lifetime_deposited_micros + ?, updated_at = ?
-         WHERE id = ?`,
-        [amountMicros, amountMicros, new Date().toISOString(), wallet.id]
-      );
-
-      const updatedWallet = (await tx.queryOne<{ available_micros: number }>(
-        'SELECT available_micros FROM advertiser_wallets WHERE id = ?',
-        [wallet.id]
-      ))!;
-      const newBalance = Number(updatedWallet.available_micros);
-
-      const invNumber = `LOOMA-INV-${new Date().getFullYear()}-${Math.floor(1000 + Math.random() * 9000)}`;
-      await tx.execute(
-        `INSERT INTO invoices (id, advertiser_id, invoice_number, deposit_id, amount_micros, currency, status)
-         VALUES (?, ?, ?, ?, ?, 'USD', 'paid')`,
-        [`inv_${crypto.randomUUID().slice(0, 10)}`, advertiserId, invNumber, depositId, amountMicros]
-      );
-
-      await tx.execute(
-        `INSERT INTO financial_ledger (id, idempotency_key, account_type, account_id, entry_type, direction, amount_micros, balance_after_micros, currency, reference_type, reference_id, description)
-         VALUES (?, ?, 'advertiser_wallet', ?, 'deposit', 'credit', ?, ?, 'USD', 'deposit', ?, ?)`,
-        [
-          `led_${crypto.randomUUID().slice(0, 12)}`,
-          `led_${idem}`,
-          wallet.id,
-          amountMicros,
-          newBalance,
-          depositId,
-          `Prepaid wallet credit via ${provider} (${checkout.providerRef})`,
-        ]
-      );
-
-      return {
-        duplicate: false,
-        mode: 'sandbox',
+      res.json({
+        verified: true,
+        alreadySettled: true,
         status: 'completed',
-        depositId,
-        providerRef: checkout.providerRef,
-        invoiceNumber: invNumber,
-        balanceAfterMicros: newBalance,
-      };
+        depositId: dep.id,
+        providerRef: dep.provider_ref,
+        balanceAfterMicros: Number(wallet?.available_micros ?? 0),
+      });
+      return;
+    }
+
+    let statusResp;
+    try {
+      statusResp = await getLoomaPayPaymentStatus(dep.provider_ref, {
+        serviceBinding: loomaPayBinding,
+      });
+    } catch (err) {
+      if (err instanceof LoomaPayConfigError) {
+        res.status(503).json({ error: err.message });
+        return;
+      }
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Unable to verify payment status with Looma Pay',
+      });
+      return;
+    }
+
+    if (!statusResp.paid) {
+      if (statusResp.status === 'failed' || statusResp.status === 'cancelled' || statusResp.status === 'expired') {
+        await db.execute("UPDATE deposits SET status = 'failed' WHERE id = ? AND status = 'pending'", [dep.id]);
+      }
+      res.json({
+        verified: false,
+        status: statusResp.status,
+        depositId: dep.id,
+        providerRef: dep.provider_ref,
+      });
+      return;
+    }
+
+    const settled = await settleLoomaPayDeposit(db, {
+      depositId: dep.id,
+      reference: dep.provider_ref,
+      verifiedAmountMinor: statusResp.amountMinor,
+      source: 'status_verify',
+      eventRef: statusResp.transactionId,
     });
 
-    if (advAccount?.billing_email) {
+    if (settled.status === 'amount_mismatch') {
+      res.status(409).json({
+        error: `Verified payment amount (${settled.receivedMinor} cents) does not match deposit amount (${settled.expectedMinor} cents).`,
+      });
+      return;
+    }
+    if (settled.status === 'not_found') {
+      res.status(404).json({ error: 'Deposit or wallet not found' });
+      return;
+    }
+    if (settled.status === 'invalid_state') {
+      res.status(409).json({ error: `Deposit cannot be settled from state ${settled.currentStatus}` });
+      return;
+    }
+
+    if (settled.status === 'settled' && settled.billingEmail) {
       await queueTransactionalEmail(db, {
-        to: advAccount.billing_email,
-        subject: `Looma Advertising — Deposit Receipt (${result.invoiceNumber})`,
-        bodyText: `We credited $${parsedAmount.toFixed(2)} to your prepaid advertising wallet via ${provider} (${result.providerRef}).`,
+        to: settled.billingEmail,
+        subject: `Looma Advertising — Deposit Receipt (${settled.invoiceNumber})`,
+        bodyText: `We credited $${(settled.amountMicros / 1_000_000).toFixed(2)} to your prepaid advertising wallet via Looma Pay (${settled.providerRef}).`,
         category: 'billing',
       });
     }
 
-    res.status(201).json(result);
+    res.json({
+      verified: true,
+      alreadySettled: settled.status === 'already_settled',
+      status: 'completed',
+      depositId: settled.depositId,
+      providerRef: dep.provider_ref,
+      invoiceNumber: settled.status === 'settled' ? settled.invoiceNumber : undefined,
+      balanceAfterMicros: settled.balanceAfterMicros,
+    });
   });
 
-  // POST /api/advertiser/refund
+  // POST /api/advertiser/refund (Debits wallet atomically and dispatches system refund via Looma Pay)
   router.post('/refund', async (req: AuthenticatedRequest, res: Response) => {
     const advertiserId = await resolveAdvertiserId(req);
     if (!advertiserId) {
@@ -1596,9 +1756,35 @@ export function createAdvertiserRouter(db: DbClient, mediaStorage?: MediaStorage
       return;
     }
     const { amountUsd: parsedAmount, reason } = refValidation.value;
+    const requestedDepositId = asTrimmedString(req.body?.depositId);
 
     const amountMicros = Math.round(parsedAmount * 1_000_000);
-    const outcome = await withTransaction(db, async (tx) => {
+    const amountMinor = usdToMinorUnits(parsedAmount);
+    const refId = `rfd_${crypto.randomUUID().slice(0, 10)}`;
+
+    const targetDeposit = requestedDepositId
+      ? await db.queryOne<{ id: string; provider_ref: string; amount_micros: number; status: string }>(
+          `SELECT id, provider_ref, amount_micros, status
+           FROM deposits
+           WHERE id = ? AND advertiser_id = ? AND provider = 'looma_pay' AND status = 'completed'`,
+          [requestedDepositId, advertiserId]
+        )
+      : await db.queryOne<{ id: string; provider_ref: string; amount_micros: number; status: string }>(
+          `SELECT id, provider_ref, amount_micros, status
+           FROM deposits
+           WHERE advertiser_id = ? AND provider = 'looma_pay' AND status = 'completed'
+           ORDER BY created_at DESC
+           LIMIT 1`,
+          [advertiserId]
+        );
+
+    if (!targetDeposit) {
+      res.status(400).json({ error: 'No completed Looma Pay deposit found to refund.' });
+      return;
+    }
+
+    // Atomically reserve/debit wallet balance prior to calling Looma Pay to prevent concurrent double-refund races
+    const debitClaim = await withTransaction(db, async (tx) => {
       const wallet = await tx.queryOne<{ id: string }>(
         'SELECT id FROM advertiser_wallets WHERE advertiser_id = ?',
         [advertiserId]
@@ -1621,8 +1807,53 @@ export function createAdvertiserRouter(db: DbClient, mediaStorage?: MediaStorage
         'SELECT available_micros FROM advertiser_wallets WHERE id = ?',
         [wallet.id]
       ))!;
-      const newBalance = Number(updatedWallet.available_micros);
-      const refId = `rfd_${crypto.randomUUID().slice(0, 10)}`;
+      return { walletId: wallet.id, balanceAfterMicros: Number(updatedWallet.available_micros) };
+    });
+
+    if ('error' in debitClaim) {
+      res.status(400).json({ error: debitClaim.error });
+      return;
+    }
+
+    let refundResp;
+    try {
+      refundResp = await refundLoomaPayPayment(
+        {
+          reference: targetDeposit.provider_ref,
+          amountMinor,
+          currency: 'USD',
+          reason: String(reason),
+          idempotencyKey: refId,
+          metadata: {
+            advertiserId,
+            depositId: targetDeposit.id,
+            refundId: refId,
+          },
+        },
+        { serviceBinding: loomaPayBinding }
+      );
+    } catch (err) {
+      // Restore wallet balance if Looma Pay refund did not succeed
+      await db.execute(
+        'UPDATE advertiser_wallets SET available_micros = available_micros + ?, updated_at = ? WHERE id = ?',
+        [amountMicros, new Date().toISOString(), debitClaim.walletId]
+      );
+      if (err instanceof LoomaPayConfigError) {
+        res.status(503).json({ error: err.message });
+        return;
+      }
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Looma Pay refund dispatch failed',
+      });
+      return;
+    }
+
+    await withTransaction(db, async (tx) => {
+      if (amountMicros >= Number(targetDeposit.amount_micros)) {
+        await tx.execute("UPDATE deposits SET status = 'refunded' WHERE id = ? AND status = 'completed'", [
+          targetDeposit.id,
+        ]);
+      }
 
       await tx.execute(
         `INSERT INTO financial_ledger (id, idempotency_key, account_type, account_id, entry_type, direction, amount_micros, balance_after_micros, currency, reference_type, reference_id, description)
@@ -1630,22 +1861,21 @@ export function createAdvertiserRouter(db: DbClient, mediaStorage?: MediaStorage
         [
           `led_${crypto.randomUUID().slice(0, 12)}`,
           `led_${refId}`,
-          wallet.id,
+          debitClaim.walletId,
           amountMicros,
-          newBalance,
+          debitClaim.balanceAfterMicros,
           refId,
-          String(reason),
+          `Looma Pay refund (${refundResp.refundReference}): ${String(reason)}`,
         ]
       );
-
-      return { refundId: refId, balanceAfterMicros: newBalance };
     });
 
-    if ('error' in outcome) {
-      res.status(400).json({ error: outcome.error });
-      return;
-    }
-    res.status(201).json(outcome);
+    res.status(201).json({
+      refundId: refId,
+      refundReference: refundResp.refundReference,
+      depositId: targetDeposit.id,
+      balanceAfterMicros: debitClaim.balanceAfterMicros,
+    });
   });
 
   return router;

@@ -53,6 +53,7 @@ export function createAdminWorkerApp() {
       bindings: {
         r2MediaBucket: Boolean(c.env?.MEDIA_BUCKET),
         hyperdrive: Boolean(c.env?.HYPERDRIVE),
+        loomaPayService: Boolean(c.env?.LOOMA_PAY),
         databaseConfigured: Boolean(resolveWorkerConnectionString(c.env || {})),
       },
     });
@@ -100,7 +101,7 @@ export function createAdminWorkerApp() {
   app.all('/api/admin/*', async (c) => {
     c.header('Cache-Control', 'no-store');
     const res = await withWorkerDb(c.env, async (db) =>
-      executeAppRouterOnHono(c, '/api/admin', createAdminRouter(db))
+      executeAppRouterOnHono(c, '/api/admin', createAdminRouter(db, c.env?.LOOMA_PAY))
     );
     return res ?? c.json({ error: 'API endpoint not found' }, 404);
   });

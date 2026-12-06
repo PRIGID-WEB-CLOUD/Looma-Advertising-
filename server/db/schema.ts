@@ -42,7 +42,7 @@ export const publisherAccounts = pgTable('publisher_accounts', {
   approvalStatus: text('approval_status').notNull().default('pending'),
   trafficQualityScore: integer('traffic_quality_score').notNull().default(95),
   customRevenueShareBps: integer('custom_revenue_share_bps'),
-  payoutMethodType: text('payout_method_type').notNull().default('bank_transfer'),
+  payoutMethodType: text('payout_method_type').notNull().default('looma_pay'),
   payoutDestination: text('payout_destination').notNull().default(''),
   createdAt: timestamp('created_at', { withTimezone: true, mode: 'string' }).notNull().defaultNow(),
 });

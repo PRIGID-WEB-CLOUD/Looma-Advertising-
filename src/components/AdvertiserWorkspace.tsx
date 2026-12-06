@@ -190,8 +190,9 @@ export const AdvertiserWorkspace: React.FC<AdvertiserWorkspaceProps> = ({ active
 
   // Deposit & Refund state
   const [depositAmount, setDepositAmount] = useState('250');
-  const [depositProvider, setDepositProvider] = useState('paystack');
+  const [depositProvider, setDepositProvider] = useState('looma_pay');
   const [depositMsg, setDepositMsg] = useState<string | null>(null);
+  const [verifyingDepositId, setVerifyingDepositId] = useState<string | null>(null);
   const [refundAmount, setRefundAmount] = useState('25');
 
   // Standalone Targeting & Budget Editor state
@@ -321,6 +322,23 @@ export const AdvertiserWorkspace: React.FC<AdvertiserWorkspaceProps> = ({ active
 
   useEffect(() => {
     loadAll();
+    const params = new URLSearchParams(window.location.search);
+    const ref = params.get('loomaPayRef');
+    const status = params.get('loomaPayStatus');
+    if (ref || status) {
+      setTab('billing');
+      const cleanUrl = new URL(window.location.href);
+      cleanUrl.searchParams.delete('loomaPayRef');
+      cleanUrl.searchParams.delete('loomaPayStatus');
+      window.history.replaceState({}, '', `${cleanUrl.pathname}${cleanUrl.search}${cleanUrl.hash}`);
+      if (status === 'cancelled') {
+        window.setTimeout(() => {
+          setError('Looma Pay checkout was cancelled before payment completed.');
+        }, 0);
+      } else if (ref) {
+        void verifyDepositStatus(ref);
+      }
+    }
   }, []);
 
   useEffect(() => {
@@ -499,17 +517,24 @@ export const AdvertiserWorkspace: React.FC<AdvertiserWorkspaceProps> = ({ active
         setTab('campaigns');
         await loadAll();
       } else {
-        const res = await apiRequest<{ campaignId: string }>('/api/advertiser/campaigns', {
-          method: 'POST',
-          body: JSON.stringify({
-            ...form,
-            mediaUrl: form.format === 'text' ? '' : form.mediaUrl,
-            countries: countriesArr.length > 0 ? countriesArr : ['ALL'],
-            deviceCategories: devicesArr.length > 0 ? devicesArr : ['desktop', 'mobile'],
-            contextualCategories: contextualArr.length > 0 ? contextualArr : ['ALL'],
-          }),
-        });
-        setActionMsg(`Campaign ${res.campaignId} created and submitted to moderation queue.`);
+        const res = await apiRequest<{ campaignId: string; status?: string; autoApproved?: boolean }>(
+          '/api/advertiser/campaigns',
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              ...form,
+              mediaUrl: form.format === 'text' ? '' : form.mediaUrl,
+              countries: countriesArr.length > 0 ? countriesArr : ['ALL'],
+              deviceCategories: devicesArr.length > 0 ? devicesArr : ['desktop', 'mobile'],
+              contextualCategories: contextualArr.length > 0 ? contextualArr : ['ALL'],
+            }),
+          }
+        );
+        setActionMsg(
+          res.autoApproved || res.status === 'active'
+            ? `Campaign ${res.campaignId} created and immediately active.`
+            : `Campaign ${res.campaignId} created and submitted to moderation queue.`
+        );
         setForm(createInitialForm());
         setTab('campaigns');
         await loadAll();
@@ -634,6 +659,42 @@ export const AdvertiserWorkspace: React.FC<AdvertiserWorkspaceProps> = ({ active
     }
   }
 
+  async function verifyDepositStatus(depositIdOrRef: string) {
+    setError(null);
+    setVerifyingDepositId(depositIdOrRef);
+    try {
+      const res = await apiRequest<{
+        verified?: boolean;
+        status: string;
+        alreadySettled?: boolean;
+        depositId: string;
+        providerRef: string;
+        invoiceNumber?: string | null;
+        balanceAfterMicros?: number;
+        message?: string;
+      }>(`/api/advertiser/deposits/${encodeURIComponent(depositIdOrRef)}/verify`, {
+        method: 'POST',
+      });
+      if (res.verified || res.status === 'completed' || res.status === 'succeeded') {
+        setLiveCheckoutUrl(null);
+        setDepositMsg(
+          res.alreadySettled
+            ? `Looma Pay deposit (${res.providerRef}) is already settled in your wallet.`
+            : `Looma Pay payment confirmed (${res.providerRef}). ${res.invoiceNumber ? `Receipt ${res.invoiceNumber} added to your ledger.` : 'Wallet credited.'}`
+        );
+      } else if (res.status === 'failed' || res.status === 'cancelled' || res.status === 'expired') {
+        setError(res.message || `Looma Pay payment ${res.status} (${res.providerRef}).`);
+      } else {
+        setDepositMsg(res.message || `Looma Pay payment (${res.providerRef}) is still pending confirmation.`);
+      }
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to verify Looma Pay deposit status');
+    } finally {
+      setVerifyingDepositId(null);
+    }
+  }
+
   async function handleDeposit(e: React.FormEvent) {
     e.preventDefault();
     setError(null);
@@ -654,36 +715,24 @@ export const AdvertiserWorkspace: React.FC<AdvertiserWorkspaceProps> = ({ active
       setBillingErrors((prev) => ({ ...prev, ...check.errors }));
       return;
     }
-    const providerLabels: Record<string, string> = {
-      paystack: 'Paystack',
-      flutterwave: 'Flutterwave',
-      bank_transfer: 'Bank Transfer',
-    };
-    const providerLabel = providerLabels[depositProvider] || depositProvider;
     try {
       const res = await apiRequest<{
         depositId: string;
-        mode?: 'live' | 'sandbox';
-        providerRef?: string;
-        invoiceNumber?: string;
+        provider: string;
+        providerRef: string;
+        status: string;
         checkoutUrl?: string | null;
       }>('/api/advertiser/deposit', {
         method: 'POST',
         body: JSON.stringify({
           amountUsd: check.value!.amountUsd,
-          provider: check.value!.provider,
+          provider: 'looma_pay',
         }),
       });
-      if (res.mode === 'live') {
-        setLiveCheckoutUrl(res.checkoutUrl || null);
-        setDepositMsg(
-          `${providerLabel} checkout initialized (${res.providerRef}). Complete payment to credit your wallet.`
-        );
-      } else {
-        setDepositMsg(
-          `$${check.value!.amountUsd.toFixed(2)} credited via ${providerLabel}. Receipt ${res.invoiceNumber || res.depositId} added to your ledger.`
-        );
-      }
+      setLiveCheckoutUrl(res.checkoutUrl || null);
+      setDepositMsg(
+        `Looma Pay checkout created (${res.providerRef}). Complete payment on Looma Pay to credit your prepaid wallet.`
+      );
       await loadAll();
     } catch (err) {
       const fe = extractFieldErrors(err);
@@ -993,10 +1042,43 @@ export const AdvertiserWorkspace: React.FC<AdvertiserWorkspaceProps> = ({ active
                       </div>
                     </td>
                     <td className="py-3.5 px-4">
-                      <div className="text-xs font-medium text-slate-900 dark:text-slate-100 capitalize">
-                        {c.status.replace('_', ' ')}
-                      </div>
-                      <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                      {(() => {
+                        const statusStyles: Record<string, string> = {
+                          active:
+                            'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/50 dark:text-emerald-300 dark:border-emerald-900',
+                          paused:
+                            'bg-slate-100 text-slate-700 border-slate-200 dark:bg-slate-800 dark:text-slate-300 dark:border-slate-700',
+                          finished:
+                            'bg-indigo-50 text-indigo-700 border-indigo-200 dark:bg-indigo-950/50 dark:text-indigo-300 dark:border-indigo-900',
+                          pending_review:
+                            'bg-amber-50 text-amber-800 border-amber-200 dark:bg-amber-950/50 dark:text-amber-300 dark:border-amber-900',
+                          pending:
+                            'bg-amber-50 text-amber-800 border-amber-200 dark:bg-amber-950/50 dark:text-amber-300 dark:border-amber-900',
+                          rejected:
+                            'bg-red-50 text-red-700 border-red-200 dark:bg-red-950/50 dark:text-red-300 dark:border-red-900',
+                          suspended:
+                            'bg-red-50 text-red-700 border-red-200 dark:bg-red-950/50 dark:text-red-300 dark:border-red-900',
+                          archived:
+                            'bg-slate-100 text-slate-500 border-slate-200 dark:bg-slate-900 dark:text-slate-400 dark:border-slate-800',
+                        };
+                        const statusLabels: Record<string, string> = {
+                          pending_review: 'Pending Review',
+                          pending: 'Pending Review',
+                          finished: 'Finished',
+                        };
+                        const badgeClass =
+                          statusStyles[c.status] ||
+                          'bg-slate-100 text-slate-700 border-slate-200 dark:bg-slate-800 dark:text-slate-300 dark:border-slate-700';
+                        const label = statusLabels[c.status] || c.status.replace(/_/g, ' ');
+                        return (
+                          <span
+                            className={`inline-flex items-center px-2 py-0.5 rounded-md border text-[11px] font-semibold capitalize whitespace-nowrap ${badgeClass}`}
+                          >
+                            {label}
+                          </span>
+                        );
+                      })()}
+                      <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-1 whitespace-nowrap">
                         Moderation: {c.moderation_status}
                       </div>
                     </td>
@@ -2488,10 +2570,10 @@ export const AdvertiserWorkspace: React.FC<AdvertiserWorkspaceProps> = ({ active
             >
               <div className="flex items-center gap-2 text-sm font-semibold">
                 <Wallet className="w-4 h-4 text-blue-700 dark:text-blue-400" />
-                <span>Add Prepaid Funds (Paystack / Flutterwave)</span>
+                <span>Add Prepaid Funds via Looma Pay</span>
               </div>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                Prepaid wallets exclusively at launch. Funds reserve atomically on ad delivery so campaigns can never overspend available balance.
+                Prepaid wallets funded directly through Looma Pay system settlement. Funds reserve atomically on ad delivery so campaigns can never overspend available balance.
               </p>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
@@ -2514,7 +2596,7 @@ export const AdvertiserWorkspace: React.FC<AdvertiserWorkspaceProps> = ({ active
                   <FieldError id="dep-amount-err" message={billingErrors.amountUsd} />
                 </div>
                 <div>
-                  <label htmlFor="dep-provider" className="block text-xs font-medium mb-1">Payment Provider</label>
+                  <label htmlFor="dep-provider" className="block text-xs font-medium mb-1">Payment Rail</label>
                   <select
                     id="dep-provider"
                     value={depositProvider}
@@ -2526,9 +2608,7 @@ export const AdvertiserWorkspace: React.FC<AdvertiserWorkspaceProps> = ({ active
                     aria-describedby={billingErrors.provider ? 'dep-provider-err' : undefined}
                     className={`w-full px-3 py-2 text-sm rounded-lg border ${fieldBorderClass(Boolean(billingErrors.provider))} bg-white dark:bg-slate-950`}
                   >
-                    <option value="paystack">Paystack</option>
-                    <option value="flutterwave">Flutterwave</option>
-                    <option value="bank_transfer">Bank Transfer</option>
+                    <option value="looma_pay">Looma Pay</option>
                   </select>
                   <FieldError id="dep-provider-err" message={billingErrors.provider} />
                 </div>
@@ -2537,7 +2617,7 @@ export const AdvertiserWorkspace: React.FC<AdvertiserWorkspaceProps> = ({ active
                 type="submit"
                 className="w-full py-2 text-sm font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-lg"
               >
-                Deposit Funds
+                Continue to Looma Pay
               </button>
 
               {depositMsg && (
@@ -2556,15 +2636,45 @@ export const AdvertiserWorkspace: React.FC<AdvertiserWorkspaceProps> = ({ active
 
               {liveCheckoutUrl && (
                 <div className="p-3 rounded-lg border border-blue-200 dark:border-blue-900 bg-blue-50 dark:bg-blue-950/30 text-xs space-y-1.5">
-                  <div className="font-semibold text-blue-900 dark:text-blue-200">Hosted Payment Checkout Ready</div>
+                  <div className="font-semibold text-blue-900 dark:text-blue-200">Looma Pay Checkout Ready</div>
                   <a
                     href={liveCheckoutUrl}
                     target="_blank"
                     rel="noopener noreferrer"
                     className="inline-block font-medium text-blue-700 dark:text-blue-300 underline break-all"
                   >
-                    Open Provider Payment Page
+                    Proceed to Looma Pay Checkout
                   </a>
+                </div>
+              )}
+
+              {billing.deposits.some((d) => d.status === 'pending') && (
+                <div className="pt-3 border-t border-slate-200 dark:border-slate-800 space-y-2">
+                  <div className="text-xs font-medium text-slate-700 dark:text-slate-300">Pending Looma Pay Deposits</div>
+                  <div className="space-y-1.5">
+                    {billing.deposits
+                      .filter((d) => d.status === 'pending')
+                      .slice(0, 4)
+                      .map((dep) => (
+                        <div
+                          key={dep.id}
+                          className="flex items-center justify-between gap-2 p-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 text-xs"
+                        >
+                          <div className="min-w-0">
+                            <div className="font-mono font-medium truncate">{formatMicros(dep.amount_micros)}</div>
+                            <div className="text-[11px] text-slate-500 font-mono truncate">{dep.provider_ref}</div>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={verifyingDepositId === dep.id}
+                            onClick={() => void verifyDepositStatus(dep.id)}
+                            className="px-2.5 py-1 text-[11px] font-medium border border-blue-200 dark:border-blue-800 text-blue-700 dark:text-blue-300 rounded-md hover:bg-blue-50 dark:hover:bg-blue-950/40 shrink-0 disabled:opacity-50"
+                          >
+                            {verifyingDepositId === dep.id ? 'Checking...' : 'Verify Status'}
+                          </button>
+                        </div>
+                      ))}
+                  </div>
                 </div>
               )}
 

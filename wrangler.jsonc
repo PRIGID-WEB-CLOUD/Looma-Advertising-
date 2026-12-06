@@ -12,7 +12,7 @@
     "directory": "./dist",
     "binding": "ASSETS",
     "not_found_handling": "single-page-application",
-    "run_worker_first": ["/api/*", "/sdk/*", "/admin", "/admin/*"]
+    "run_worker_first": ["/api/*", "/ads/*", "/sdk/*", "/admin", "/admin/*"]
   },
   "r2_buckets": [
     {
@@ -39,6 +39,12 @@
     {
       "binding": "HYPERDRIVE",
       "id": "42733ba1ed544ceb9ab1d29b0b6d0b5e"
+    }
+  ],
+  "services": [
+    {
+      "binding": "LOOMA_PAY",
+      "service": "looma-pay"
     }
   ],
   "triggers": {

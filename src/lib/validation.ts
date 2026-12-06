@@ -330,8 +330,8 @@ export const ALLOWED_AD_FORMATS = ['image', 'banner', 'native', 'text', 'video',
 export const ALLOWED_PLACEMENT_FORMATS = ['banner', 'responsive', 'native', 'video', 'in_feed', 'interstitial'] as const;
 export const ALLOWED_PROPERTY_TYPES = ['website', 'ios_app', 'android_app', 'web_app'] as const;
 export const ALLOWED_VERIFICATION_METHODS = ['dns_txt', 'meta_tag', 'ads_txt'] as const;
-export const ALLOWED_DEPOSIT_PROVIDERS = ['paystack', 'flutterwave', 'stripe', 'bank_transfer'] as const;
-export const ALLOWED_PAYOUT_METHODS = ['bank_transfer', 'paystack', 'flutterwave'] as const;
+export const ALLOWED_DEPOSIT_PROVIDERS = ['looma_pay'] as const;
+export const ALLOWED_PAYOUT_METHODS = ['looma_pay'] as const;
 export const ALLOWED_CURRENCIES = ['USD', 'EUR', 'GBP', 'CAD', 'NGN', 'KES'] as const;
 export const ALLOWED_TIMEZONES = [
   'UTC',
@@ -1120,9 +1120,9 @@ export function validateDepositInput(input: {
   });
   if (amountRes.error) errors.amountUsd = amountRes.error;
 
-  const provider = asTrimmedString(input.provider ?? 'paystack') || '';
+  const provider = asTrimmedString(input.provider ?? 'looma_pay') || '';
   if (!(ALLOWED_DEPOSIT_PROVIDERS as readonly string[]).includes(provider)) {
-    errors.provider = 'Select a supported payment provider.';
+    errors.provider = 'Deposits are processed exclusively via Looma Pay.';
   }
 
   const idem = input.idempotencyKey !== undefined ? asTrimmedString(input.idempotencyKey) : null;
@@ -1438,6 +1438,7 @@ export function validatePlatformSettingsInput(input: Record<string, unknown>): V
     'third_party_revenue_allocation_enabled',
     'third_party_publisher_payouts_enabled',
     'postpaid_advertiser_credit_enabled',
+    'auto_approve_funded_campaigns',
     'admin_claimed',
   ]);
 

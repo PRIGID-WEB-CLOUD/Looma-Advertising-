@@ -15,6 +15,10 @@ import {
   signLoomaSsoAssertion,
 } from './loomaAdapter';
 import { computePercentile, getOperationalMonitoringSnapshot, recordAdDeliveryMetric } from './monitoring';
+import {
+  ensureSuperAdminOneMillionDeposits,
+  SUPER_ADMIN_ONE_MILLION_MICROS,
+} from './superAdminDeposit';
 import { runScheduledJob } from '../jobs';
 
 test('Initial launch feature flags keep Looma first-party exclusive and disable external third-party network features', async () => {
@@ -300,6 +304,53 @@ test('Operational monitoring computes accurate latency percentiles and database 
     assert.equal(snap.status, 'healthy');
     assert.ok(snap.delivery.adRequestsTotal >= 1);
     assert.ok(snap.ledgerAndReservations.total_ledger_entries >= 1);
+  } finally {
+    await db.close();
+  }
+});
+
+test('Super Admin receives exactly $1,000,000 in both Advertiser and Publisher wallets idempotently under concurrent calls', async () => {
+  const db = await getDb(':memory:');
+  try {
+    await seedDatabaseIfEmpty(db);
+
+    const results = await Promise.all([
+      ensureSuperAdminOneMillionDeposits(db),
+      ensureSuperAdminOneMillionDeposits(db),
+      ensureSuperAdminOneMillionDeposits(db),
+    ]);
+
+    for (const r of results) {
+      assert.equal(r.advertiserBalanceMicros, SUPER_ADMIN_ONE_MILLION_MICROS);
+      assert.equal(r.publisherBalanceMicros, SUPER_ADMIN_ONE_MILLION_MICROS);
+    }
+
+    const repeat = await ensureSuperAdminOneMillionDeposits(db);
+    assert.equal(repeat.applied, false);
+    assert.equal(repeat.advertiserCredited, false);
+    assert.equal(repeat.publisherCredited, false);
+    assert.equal(repeat.advertiserBalanceMicros, SUPER_ADMIN_ONE_MILLION_MICROS);
+    assert.equal(repeat.publisherBalanceMicros, SUPER_ADMIN_ONE_MILLION_MICROS);
+
+    const advWal = (await db.queryOne<{ available_micros: number; lifetime_deposited_micros: number }>(
+      'SELECT available_micros, lifetime_deposited_micros FROM advertiser_wallets WHERE advertiser_id = ?',
+      [repeat.advertiserId!]
+    ))!;
+    assert.equal(Number(advWal.available_micros), 1_000_000_000_000);
+    assert.equal(Number(advWal.lifetime_deposited_micros), 1_000_000_000_000);
+
+    const pubWal = (await db.queryOne<{ available_micros: number; lifetime_earned_micros: number }>(
+      'SELECT available_micros, lifetime_earned_micros FROM publisher_wallets WHERE publisher_id = ?',
+      [repeat.publisherId!]
+    ))!;
+    assert.equal(Number(pubWal.available_micros), 1_000_000_000_000);
+    assert.equal(Number(pubWal.lifetime_earned_micros), 1_000_000_000_000);
+
+    const depCount = (await db.queryOne<{ cnt: number }>(
+      "SELECT COUNT(*) AS cnt FROM deposits WHERE advertiser_id = ? AND status = 'completed'",
+      [repeat.advertiserId!]
+    ))!;
+    assert.equal(Number(depCount.cnt), 1);
   } finally {
     await db.close();
   }

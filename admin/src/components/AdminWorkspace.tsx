@@ -497,6 +497,19 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({ activeTab }) => 
                             <span className="font-mono text-[11px] px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300">
                               {rowSpec.label} · {rowDims}
                             </span>
+                            <span
+                              className={`text-[11px] font-semibold px-1.5 py-0.5 rounded border capitalize whitespace-nowrap ${
+                                c.status === 'active'
+                                  ? 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/50 dark:text-emerald-300 dark:border-emerald-900'
+                                  : c.status === 'finished'
+                                    ? 'bg-indigo-50 text-indigo-700 border-indigo-200 dark:bg-indigo-950/50 dark:text-indigo-300 dark:border-indigo-900'
+                                    : c.status === 'rejected' || c.status === 'suspended'
+                                      ? 'bg-red-50 text-red-700 border-red-200 dark:bg-red-950/50 dark:text-red-300 dark:border-red-900'
+                                      : 'bg-amber-50 text-amber-800 border-amber-200 dark:bg-amber-950/50 dark:text-amber-300 dark:border-amber-900'
+                              }`}
+                            >
+                              {String(c.status || 'pending_review').replace(/_/g, ' ')}
+                            </span>
                             <span>
                               {c.company_name} · {c.pricing_model} ({formatMicros(c.max_bid_micros)}) · Moderation: {c.moderation_status}
                             </span>
@@ -1282,6 +1295,14 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({ activeTab }) => 
                   onChange={(e) => setSettings({ ...settings, postpaid_advertiser_credit_enabled: e.target.checked })}
                 />
                 <span>Enable Postpaid Advertiser Credit Accounts (Disabled at Launch — Prepaid Only)</span>
+              </label>
+              <label className="flex items-center gap-2 text-xs" data-testid="toggle-auto-approve-campaigns">
+                <input
+                  type="checkbox"
+                  checked={Boolean(settings.auto_approve_funded_campaigns)}
+                  onChange={(e) => setSettings({ ...settings, auto_approve_funded_campaigns: e.target.checked })}
+                />
+                <span>Auto-Approve Funded Campaigns (Launch Clean Ads Immediately Without Review Queue)</span>
               </label>
             </div>
 

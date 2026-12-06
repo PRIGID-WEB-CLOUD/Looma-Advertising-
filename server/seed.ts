@@ -185,8 +185,8 @@ export async function seedDatabaseIfEmpty(db: DbClient): Promise<void> {
       'INSERT INTO publisher_accounts (id, user_id, organization_name, publisher_type, country, currency, approval_status, traffic_quality_score, custom_revenue_share_bps, payout_method_type, payout_destination)',
       11,
       [
-        ['pub_1', 'usr_pub_1', 'Meridian Digital Media', 'third_party', 'GB', 'USD', 'approved', 96, 7200, 'bank_transfer', 'IBAN •••• 4821 (Barclays UK)'],
-        ['pub_2', 'usr_pub_2', 'FinPulse Europe S.r.l.', 'third_party', 'IT', 'USD', 'pending', 89, null, 'paystack', 'Meridian Treasury •••• 9104'],
+        ['pub_1', 'usr_pub_1', 'Meridian Digital Media', 'third_party', 'GB', 'USD', 'approved', 96, 7200, 'looma_pay', 'LP-DEST-4821 (Meridian Treasury)'],
+        ['pub_2', 'usr_pub_2', 'FinPulse Europe S.r.l.', 'third_party', 'IT', 'USD', 'pending', 89, null, 'looma_pay', 'LP-DEST-9104 (FinPulse Treasury)'],
       ],
       'ON CONFLICT (id) DO NOTHING'
     );
@@ -223,8 +223,8 @@ export async function seedDatabaseIfEmpty(db: DbClient): Promise<void> {
       'INSERT INTO deposits (id, advertiser_id, provider, provider_ref, idempotency_key, amount_micros, currency, status)',
       8,
       [
-        ['dep_1', 'adv_1', 'paystack', 'PSK-90418274', 'idem_dep_seed_1', 4_000_000_000, 'USD', 'completed'],
-        ['dep_2', 'adv_1', 'stripe', 'pi_3Q9Looma8241', 'idem_dep_seed_2', 2_500_000_000, 'USD', 'completed'],
+        ['dep_1', 'adv_1', 'looma_pay', 'LP-90418274', 'idem_dep_seed_1', 4_000_000_000, 'USD', 'completed'],
+        ['dep_2', 'adv_1', 'looma_pay', 'LP-82410093', 'idem_dep_seed_2', 2_500_000_000, 'USD', 'completed'],
       ],
       'ON CONFLICT (id) DO NOTHING'
     );
@@ -245,8 +245,8 @@ export async function seedDatabaseIfEmpty(db: DbClient): Promise<void> {
       'INSERT INTO financial_ledger (id, idempotency_key, account_type, account_id, entry_type, direction, amount_micros, balance_after_micros, currency, reference_type, reference_id, description)',
       12,
       [
-        ['led_1', 'idem_seed_led_1', 'advertiser_wallet', 'wal_adv_1', 'deposit', 'credit', 4_000_000_000, 4_000_000_000, 'USD', 'deposit', 'dep_1', 'Prepaid wallet deposit via Paystack (PSK-90418274)'],
-        ['led_2', 'idem_seed_led_2', 'advertiser_wallet', 'wal_adv_1', 'deposit', 'credit', 2_500_000_000, 6_500_000_000, 'USD', 'deposit', 'dep_2', 'Prepaid wallet deposit via Stripe (pi_3Q9Looma8241)'],
+        ['led_1', 'idem_seed_led_1', 'advertiser_wallet', 'wal_adv_1', 'deposit', 'credit', 4_000_000_000, 4_000_000_000, 'USD', 'deposit', 'dep_1', 'Prepaid wallet deposit via Looma Pay (LP-90418274)'],
+        ['led_2', 'idem_seed_led_2', 'advertiser_wallet', 'wal_adv_1', 'deposit', 'credit', 2_500_000_000, 6_500_000_000, 'USD', 'deposit', 'dep_2', 'Prepaid wallet deposit via Looma Pay (LP-82410093)'],
         ['led_3', 'idem_seed_led_3', 'advertiser_wallet', 'wal_adv_1', 'ad_spend', 'debit', 138_600_000, 6_361_400_000, 'USD', 'campaign_batch', 'cmp_1', 'Verified ad delivery spend settlement (7-day cycle)'],
         ['led_4', 'idem_seed_led_4', 'publisher_wallet', 'wal_pub_1', 'publisher_earning', 'credit', 99_792_000, 642_840_000, 'USD', 'settlement', 'pub_1', 'Finalized publisher revenue share (72%)'],
         ['led_5', 'idem_seed_led_5', 'platform_revenue', 'looma_treasury', 'platform_commission', 'credit', 38_808_000, 38_808_000, 'USD', 'settlement', 'pub_1', 'Platform ad-serving commission'],
@@ -259,8 +259,8 @@ export async function seedDatabaseIfEmpty(db: DbClient): Promise<void> {
       'INSERT INTO withdrawals (id, publisher_id, amount_micros, currency, payout_method, payout_destination, status, notes)',
       8,
       [
-        ['wdr_1', 'pub_1', 300_000_000, 'USD', 'bank_transfer', 'IBAN •••• 4821 (Barclays UK)', 'paid', 'October monthly settlement'],
-        ['wdr_2', 'pub_1', 180_000_000, 'USD', 'bank_transfer', 'IBAN •••• 4821 (Barclays UK)', 'pending', 'November mid-cycle withdrawal request'],
+        ['wdr_1', 'pub_1', 300_000_000, 'USD', 'looma_pay', 'LP-DEST-4821 (Meridian Treasury)', 'paid', 'October monthly settlement'],
+        ['wdr_2', 'pub_1', 180_000_000, 'USD', 'looma_pay', 'LP-DEST-4821 (Meridian Treasury)', 'pending', 'November mid-cycle withdrawal request'],
       ],
       'ON CONFLICT (id) DO NOTHING'
     );

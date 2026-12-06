@@ -57,7 +57,9 @@ export const AccountMenu: React.FC<AccountMenuProps> = ({ user, onOpenSection, o
           <span className="text-xs font-semibold text-slate-900 dark:text-white max-w-[130px] truncate">
             {user.fullName}
           </span>
-          <span className="text-[10px] text-slate-500 dark:text-slate-400 capitalize">{user.role}</span>
+          <span className="text-[10px] text-slate-500 dark:text-slate-400 capitalize">
+            {user.role === 'admin' && user.isSuperAdmin ? 'Super Admin' : user.role}
+          </span>
         </span>
         <ChevronDown className={`w-3.5 h-3.5 text-slate-500 transition-transform ${open ? 'rotate-180' : ''}`} />
       </button>

@@ -13,6 +13,8 @@ export interface PlatformFeatureFlags {
   third_party_publisher_payouts_enabled: boolean;
   /** Postpaid credit accounts remain disabled at initial launch (prepaid wallets only). */
   postpaid_advertiser_credit_enabled: boolean;
+  /** When enabled, funded campaigns with clean policy scan launch immediately as active instead of waiting in review queue. */
+  auto_approve_funded_campaigns: boolean;
 }
 
 export const INITIAL_LAUNCH_FEATURE_FLAGS: PlatformFeatureFlags = {
@@ -22,6 +24,7 @@ export const INITIAL_LAUNCH_FEATURE_FLAGS: PlatformFeatureFlags = {
   third_party_revenue_allocation_enabled: false,
   third_party_publisher_payouts_enabled: false,
   postpaid_advertiser_credit_enabled: false,
+  auto_approve_funded_campaigns: false,
 };
 
 export type FeatureFlagKey = keyof PlatformFeatureFlags;

@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { type DbClient, withTransaction } from '../db/postgres';
+import { syncSingleCampaignCompletionInTx } from './campaignLifecycle';
 
 export type ReservationStatus = 'active' | 'captured' | 'released' | 'expired';
 
@@ -312,6 +313,8 @@ export async function captureReservationInTx(
       ]
     );
 
+    await syncSingleCampaignCompletionInTx(db, params.campaignId, nowIso);
+
     return {
       capturedMicros: charge,
       releasedExcessMicros: excessToRelease,
@@ -373,6 +376,8 @@ export async function captureReservationInTx(
     ]
   );
 
+  await syncSingleCampaignCompletionInTx(db, params.campaignId, nowIso);
+
   return {
     capturedMicros: charge,
     releasedExcessMicros: 0,
@@ -390,8 +395,8 @@ export async function releaseReservationInTx(
   requestId: string,
   reason = 'Released unused ad delivery reservation'
 ): Promise<{ released: boolean; amountMicros: number }> {
-  const resv = await db.queryOne<{ id: string; wallet_id: string; amount_micros: number }>(
-    `SELECT id, wallet_id, amount_micros
+  const resv = await db.queryOne<{ id: string; wallet_id: string; campaign_id: string; amount_micros: number }>(
+    `SELECT id, wallet_id, campaign_id, amount_micros
      FROM budget_reservations
      WHERE request_id = ? AND status = 'active'`,
     [requestId]
@@ -445,6 +450,8 @@ export async function releaseReservationInTx(
     ]
   );
 
+  await syncSingleCampaignCompletionInTx(db, resv.campaign_id, nowIso);
+
   return { released: true, amountMicros: resvAmount };
 }
 
@@ -459,10 +466,11 @@ export async function releaseExpiredReservationsInTx(db: DbClient): Promise<{
   const expiredRows = await db.query<{
     id: string;
     wallet_id: string;
+    campaign_id: string;
     request_id: string;
     amount_micros: number;
   }>(
-    `SELECT id, wallet_id, request_id, amount_micros
+    `SELECT id, wallet_id, campaign_id, request_id, amount_micros
      FROM budget_reservations
      WHERE status = 'active' AND expires_at <= ?`,
     [nowIso]
@@ -470,6 +478,7 @@ export async function releaseExpiredReservationsInTx(db: DbClient): Promise<{
 
   let releasedCount = 0;
   let totalReleasedMicros = 0;
+  const touchedCampaignIds = new Set<string>();
 
   for (const row of expiredRows) {
     const rowAmount = Number(row.amount_micros);
@@ -513,8 +522,13 @@ export async function releaseExpiredReservationsInTx(db: DbClient): Promise<{
       ]
     );
 
+    touchedCampaignIds.add(row.campaign_id);
     releasedCount += 1;
     totalReleasedMicros += rowAmount;
+  }
+
+  for (const campaignId of touchedCampaignIds) {
+    await syncSingleCampaignCompletionInTx(db, campaignId, nowIso);
   }
 
   return { releasedCount, totalReleasedMicros };

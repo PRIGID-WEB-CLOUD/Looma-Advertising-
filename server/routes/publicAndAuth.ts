@@ -4,8 +4,10 @@ import {
   AuthenticatedRequest,
   createAuthMiddleware,
   hashPassword,
+  isSuperAdminAuth,
   revokeSessionToken,
   signSessionToken,
+  SUPER_ADMIN_USER_ID,
   timingSafeSecretMatch,
   verifyPassword,
 } from '../auth';
@@ -16,13 +18,13 @@ import {
   FX_RATES,
   generateBase32Secret,
   queueTransactionalEmail,
-  verifyFlutterwaveSignature,
-  verifyPaystackSignature,
-  verifyStripeSignature,
   verifyTotpCode,
 } from '../security';
+import { settleLoomaPayDeposit, verifyLoomaPayWebhookSignature } from '../modules/loomaPayClient';
 import { getFeatureFlags } from '../modules/featureFlags';
 import { recordWebhookMetric } from '../modules/monitoring';
+import { ensureSuperAdminPortalAccounts } from '../modules/superAdminAccounts';
+import { ensureSuperAdminOneMillionDeposits } from '../modules/superAdminDeposit';
 import {
   asTrimmedString,
   validateAdminClaimInput,
@@ -243,13 +245,19 @@ export function createPublicAndAuthRouter(db: DbClient): AppRouter {
       return;
     }
 
+    await ensureSuperAdminPortalAccounts(db, {
+      userId: SUPER_ADMIN_USER_ID,
+      email: normalizedEmail,
+    });
+    await ensureSuperAdminOneMillionDeposits(db);
+
     const token = signSessionToken(
       { userId: 'usr_admin_1', email: normalizedEmail, role: 'admin' },
       claimedNow
     );
     res.status(201).json({
       token,
-      user: { id: 'usr_admin_1', email: normalizedEmail, fullName: cleanName, role: 'admin' },
+      user: { id: SUPER_ADMIN_USER_ID, email: normalizedEmail, fullName: cleanName, role: 'admin', isSuperAdmin: true },
     });
   });
 
@@ -372,6 +380,15 @@ export function createPublicAndAuthRouter(db: DbClient): AppRouter {
       return;
     }
 
+    const portal = typeof req.body?.portal === 'string' ? req.body.portal.trim().toLowerCase() : '';
+    const isSuperAdmin = isSuperAdminAuth({ id: row.id, email: row.email, role: row.role });
+    if (portal === 'public' && row.role === 'admin' && !isSuperAdmin) {
+      res.status(403).json({
+        error: 'Administrator accounts cannot sign in through the advertiser and publisher portal. Only the Super Admin can sign in here.',
+      });
+      return;
+    }
+
     // Enforce RFC 6238 TOTP 2FA if user has verified authenticator enrollment
     const totpRow = await db.queryOne<{ secret_base32: string; verified: number }>(
       'SELECT secret_base32, verified FROM totp_secrets WHERE user_id = ?',
@@ -396,13 +413,20 @@ export function createPublicAndAuthRouter(db: DbClient): AppRouter {
       }
     }
 
+    if (isSuperAdmin) {
+      await ensureSuperAdminPortalAccounts(db, {
+        userId: row.id,
+        email: row.email,
+      });
+    }
+
     const token = signSessionToken(
       { userId: row.id, email: row.email, role: row.role },
       Number(row.token_valid_after || 0) || undefined
     );
     res.json({
       token,
-      user: { id: row.id, email: row.email, fullName: row.full_name, role: row.role },
+      user: { id: row.id, email: row.email, fullName: row.full_name, role: row.role, isSuperAdmin },
     });
   });
 
@@ -655,7 +679,7 @@ export function createPublicAndAuthRouter(db: DbClient): AppRouter {
 
   // GET /api/auth/me
   router.get('/auth/me', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
-    const row = await db.queryOne(
+    const row = await db.queryOne<{ id: string; email: string; full_name: string; role: string }>(
       `SELECT u.id, u.email, u.full_name, r.name AS role
        FROM users u
        JOIN roles r ON r.id = u.role_id
@@ -666,7 +690,12 @@ export function createPublicAndAuthRouter(db: DbClient): AppRouter {
       res.status(404).json({ error: 'User not found' });
       return;
     }
-    res.json({ user: row });
+    res.json({
+      user: {
+        ...row,
+        isSuperAdmin: isSuperAdminAuth({ id: row.id, email: row.email, role: row.role }),
+      },
+    });
   });
 
   // Helper to ensure user_preferences row exists
@@ -714,11 +743,19 @@ export function createPublicAndAuthRouter(db: DbClient): AppRouter {
       return;
     }
 
-    let organizationName = 'Looma Operations';
+    const isSuperAdmin = isSuperAdminAuth({ id: userRow.id, email: userRow.email, role: userRow.role });
+    if (isSuperAdmin) {
+      await ensureSuperAdminPortalAccounts(db, {
+        userId: userRow.id,
+        email: userRow.email,
+      });
+    }
+
+    let organizationName = isSuperAdmin ? 'Looma Super Admin' : 'Looma Operations';
     let country = 'US';
     let contactEmail = userRow.email;
 
-    if (userRow.role === 'advertiser') {
+    if (userRow.role === 'advertiser' || isSuperAdmin) {
       const adv = await db.queryOne<{ company_name: string; country: string; billing_email: string }>(
         'SELECT company_name, country, billing_email FROM advertiser_accounts WHERE user_id = ?',
         [userRow.id]
@@ -755,6 +792,7 @@ export function createPublicAndAuthRouter(db: DbClient): AppRouter {
         email: userRow.email,
         fullName: userRow.full_name,
         role: userRow.role,
+        isSuperAdmin,
         organizationName,
         country,
         contactEmail,
@@ -900,116 +938,272 @@ export function createPublicAndAuthRouter(db: DbClient): AppRouter {
     res.json({ updated: true });
   });
 
-  // POST /api/webhooks/payments/:provider (Cryptographically verified + idempotent payment webhook)
+  // POST /api/webhooks/payments/:provider (Cryptographically verified + idempotent Looma Pay webhook)
   router.post('/webhooks/payments/:provider', async (req: Request, res: Response) => {
-    const provider = String(req.params.provider);
-    if (!['paystack', 'flutterwave', 'stripe'].includes(provider)) {
-      res.status(400).json({ error: 'Unsupported webhook provider' });
+    const provider = String(req.params.provider || '').trim().toLowerCase();
+    if (provider !== 'looma_pay') {
+      res.status(400).json({ error: 'Unsupported payment webhook provider. Only looma_pay is supported.' });
+      return;
+    }
+
+    const secret = process.env.LOOMA_PAY_WEBHOOK_SECRET?.trim();
+    if (!secret) {
+      recordWebhookMetric(false);
+      res.status(503).json({ error: 'LOOMA_PAY_WEBHOOK_SECRET is not configured' });
       return;
     }
 
     const rawBody = (req as Request & { rawBody?: Buffer }).rawBody ?? Buffer.from(JSON.stringify(req.body ?? {}), 'utf8');
-    let signatureVerified = false;
-
-    if (provider === 'paystack') {
-      const secret = process.env.PAYSTACK_WEBHOOK_SECRET?.trim();
-      if (!secret) {
-        recordWebhookMetric(false);
-        res.status(503).json({ error: 'PAYSTACK_WEBHOOK_SECRET is not configured' });
-        return;
-      }
-      signatureVerified = verifyPaystackSignature(rawBody, req.header('x-paystack-signature'), secret);
-      if (!signatureVerified) {
-        recordWebhookMetric(false);
-        res.status(401).json({ error: 'Invalid Paystack webhook signature' });
-        return;
-      }
-    } else if (provider === 'flutterwave') {
-      const secret = process.env.FLUTTERWAVE_WEBHOOK_HASH?.trim();
-      if (!secret) {
-        recordWebhookMetric(false);
-        res.status(503).json({ error: 'FLUTTERWAVE_WEBHOOK_HASH is not configured' });
-        return;
-      }
-      signatureVerified = verifyFlutterwaveSignature(req.header('verif-hash'), secret);
-      if (!signatureVerified) {
-        recordWebhookMetric(false);
-        res.status(401).json({ error: 'Invalid Flutterwave webhook signature' });
-        return;
-      }
-    } else if (provider === 'stripe') {
-      const secret = process.env.STRIPE_WEBHOOK_SECRET?.trim();
-      if (!secret) {
-        recordWebhookMetric(false);
-        res.status(503).json({ error: 'STRIPE_WEBHOOK_SECRET is not configured' });
-        return;
-      }
-      signatureVerified = verifyStripeSignature(rawBody, req.header('stripe-signature'), secret);
-      if (!signatureVerified) {
-        recordWebhookMetric(false);
-        res.status(401).json({ error: 'Invalid Stripe webhook signature' });
-        return;
-      }
+    const signatureVerified = verifyLoomaPayWebhookSignature(
+      rawBody,
+      {
+        signature: req.header('x-looma-signature'),
+        signature256: req.header('x-looma-signature-256'),
+      },
+      secret
+    );
+    if (!signatureVerified) {
+      recordWebhookMetric(false);
+      res.status(401).json({ error: 'Invalid Looma Pay webhook signature' });
+      return;
     }
 
-    const { eventId, advertiserId, amountUsd, eventType = 'charge.success' } = req.body ?? {};
-    const normalizedEventType = String(eventType || '').trim().toLowerCase();
-    const SETTLED_CREDIT_EVENTS = new Set(['charge.success', 'charge.completed', 'payment_intent.succeeded']);
-    if (!SETTLED_CREDIT_EVENTS.has(normalizedEventType)) {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const data = body.data && typeof body.data === 'object' && !Array.isArray(body.data) ? body.data : body;
+    const cleanEventId = asTrimmedString(body.id ?? body.eventId);
+    const normalizedEventType = String(body.event ?? body.type ?? body.eventType ?? '')
+      .trim()
+      .toLowerCase();
+
+    const HANDLED_EVENTS = new Set([
+      'payment.succeeded',
+      'payment.failed',
+      'payment.refunded',
+      'payout.completed',
+      'payout.failed',
+    ]);
+    if (!HANDLED_EVENTS.has(normalizedEventType)) {
       recordWebhookMetric(true);
       res.json({
         processed: false,
         ignored: true,
         signatureVerified,
         eventType: normalizedEventType,
-        reason: 'non_credit_event_type',
+        reason: 'unhandled_event_type',
       });
       return;
     }
 
-    const cleanEventId = asTrimmedString(eventId);
-    const cleanAdvertiserId = asTrimmedString(advertiserId);
-    const amountCheck = validateNumberRange(amountUsd, { label: 'Webhook amount', min: 0.01, max: 1_000_000, currency: true });
-    if (!cleanEventId || !cleanAdvertiserId || amountCheck.error || amountCheck.value === null) {
-      res.status(400).json({
-        error: amountCheck.error || 'eventId, advertiserId, and a valid positive amountUsd are required',
-      });
+    if (!cleanEventId) {
+      res.status(400).json({ error: 'Webhook event id is required' });
       return;
     }
 
-    const amountMicros = Math.round(amountCheck.value * 1_000_000);
+    const reference = asTrimmedString(data.reference ?? data.depositId ?? body.reference);
+    const metadata = data.metadata && typeof data.metadata === 'object' ? data.metadata : {};
+    const cleanAdvertiserId = asTrimmedString(data.advertiserId ?? metadata.advertiserId ?? body.advertiserId);
+    const withdrawalId = asTrimmedString(data.withdrawalId ?? metadata.withdrawalId ?? body.withdrawalId);
+
+    let parsedAmountMinor: number | undefined;
+    if (typeof data.amountMinor === 'number' && Number.isFinite(data.amountMinor) && data.amountMinor > 0) {
+      parsedAmountMinor = Math.round(data.amountMinor);
+    } else if (typeof data.amount_minor === 'number' && Number.isFinite(data.amount_minor) && data.amount_minor > 0) {
+      parsedAmountMinor = Math.round(data.amount_minor);
+    } else if (data.amountUsd !== undefined || body.amountUsd !== undefined) {
+      const amountCheck = validateNumberRange(data.amountUsd ?? body.amountUsd, {
+        label: 'Webhook amount',
+        min: 0.01,
+        max: 1_000_000,
+        currency: true,
+      });
+      if (amountCheck.error || amountCheck.value === null) {
+        res.status(400).json({ error: amountCheck.error || 'Invalid webhook amount' });
+        return;
+      }
+      parsedAmountMinor = Math.round(amountCheck.value * 100);
+    }
 
     try {
-      const outcome = await withTransaction(db, async (tx) => {
-        const dup = await tx.queryOne(
-          'SELECT id FROM payment_transactions WHERE provider_event_id = ?',
-          [String(eventId)]
-        );
-        if (dup) {
-          return { duplicate: true };
+      // Idempotency check on payment_transactions first
+      const existingEvent = await db.queryOne<{ id: string }>(
+        'SELECT id FROM payment_transactions WHERE provider_event_id = ?',
+        [cleanEventId]
+      );
+      if (existingEvent) {
+        recordWebhookMetric(true);
+        res.json({ processed: true, duplicate: true, signatureVerified, eventType: normalizedEventType });
+        return;
+      }
+
+      if (normalizedEventType === 'payment.failed') {
+        await withTransaction(db, async (tx) => {
+          await tx.execute(
+            `INSERT INTO payment_transactions (id, provider, provider_event_id, transaction_type, amount_micros, currency, status, raw_payload_json)
+             VALUES (?, 'looma_pay', ?, ?, ?, 'USD', 'failed', ?)
+             ON CONFLICT (provider_event_id) DO NOTHING`,
+            [
+              `ptx_${crypto.randomUUID().slice(0, 10)}`,
+              cleanEventId,
+              normalizedEventType,
+              (parsedAmountMinor ?? 0) * 10_000,
+              JSON.stringify(body),
+            ]
+          );
+          if (reference) {
+            await tx.execute(
+              `UPDATE deposits SET status = 'failed' WHERE (provider_ref = ? OR id = ?) AND status = 'pending'`,
+              [reference, reference]
+            );
+          }
+        });
+        recordWebhookMetric(true);
+        res.json({ processed: true, duplicate: false, signatureVerified, eventType: normalizedEventType });
+        return;
+      }
+
+      if (normalizedEventType === 'payment.refunded') {
+        await withTransaction(db, async (tx) => {
+          await tx.execute(
+            `INSERT INTO payment_transactions (id, provider, provider_event_id, transaction_type, amount_micros, currency, status, raw_payload_json)
+             VALUES (?, 'looma_pay', ?, ?, ?, 'USD', 'refunded', ?)
+             ON CONFLICT (provider_event_id) DO NOTHING`,
+            [
+              `ptx_${crypto.randomUUID().slice(0, 10)}`,
+              cleanEventId,
+              normalizedEventType,
+              (parsedAmountMinor ?? 0) * 10_000,
+              JSON.stringify(body),
+            ]
+          );
+          if (reference) {
+            await tx.execute(
+              `UPDATE deposits SET status = 'refunded' WHERE (provider_ref = ? OR id = ?) AND status = 'completed'`,
+              [reference, reference]
+            );
+          }
+        });
+        recordWebhookMetric(true);
+        res.json({ processed: true, duplicate: false, signatureVerified, eventType: normalizedEventType });
+        return;
+      }
+
+      if (normalizedEventType === 'payout.completed' || normalizedEventType === 'payout.failed') {
+        await withTransaction(db, async (tx) => {
+          await tx.execute(
+            `INSERT INTO payment_transactions (id, provider, provider_event_id, transaction_type, amount_micros, currency, status, raw_payload_json)
+             VALUES (?, 'looma_pay', ?, ?, ?, 'USD', ?, ?)
+             ON CONFLICT (provider_event_id) DO NOTHING`,
+            [
+              `ptx_${crypto.randomUUID().slice(0, 10)}`,
+              cleanEventId,
+              normalizedEventType,
+              (parsedAmountMinor ?? 0) * 10_000,
+              normalizedEventType === 'payout.completed' ? 'completed' : 'failed',
+              JSON.stringify(body),
+            ]
+          );
+          if (withdrawalId && normalizedEventType === 'payout.failed') {
+            await tx.execute(
+              `UPDATE withdrawals SET status = 'pending', notes = 'Looma Pay payout failed — awaiting retry', processed_at = NULL
+               WHERE id = ? AND status = 'approved'`,
+              [withdrawalId]
+            );
+          }
+        });
+        recordWebhookMetric(true);
+        res.json({ processed: true, duplicate: false, signatureVerified, eventType: normalizedEventType });
+        return;
+      }
+
+      // payment.succeeded
+      if (reference) {
+        const settled = await settleLoomaPayDeposit(db, {
+          reference,
+          verifiedAmountMinor: parsedAmountMinor,
+          source: 'webhook',
+          eventRef: cleanEventId,
+        });
+
+        if (settled.status === 'amount_mismatch') {
+          recordWebhookMetric(false);
+          res.status(409).json({
+            error: `Webhook amount (${settled.receivedMinor} cents) does not match deposit amount (${settled.expectedMinor} cents).`,
+          });
+          return;
         }
+        if (settled.status === 'invalid_state') {
+          res.status(409).json({ error: `Deposit cannot be settled from state ${settled.currentStatus}` });
+          return;
+        }
+
+        if (settled.status === 'settled' || settled.status === 'already_settled') {
+          await db.execute(
+            `INSERT INTO payment_transactions (id, provider, provider_event_id, transaction_type, amount_micros, currency, status, raw_payload_json)
+             VALUES (?, 'looma_pay', ?, ?, ?, 'USD', 'verified', ?)
+             ON CONFLICT (provider_event_id) DO NOTHING`,
+            [
+              `ptx_${crypto.randomUUID().slice(0, 10)}`,
+              cleanEventId,
+              normalizedEventType,
+              settled.amountMicros,
+              JSON.stringify(body),
+            ]
+          );
+
+          if (settled.status === 'settled' && settled.billingEmail) {
+            await queueTransactionalEmail(db, {
+              to: settled.billingEmail,
+              subject: `Looma Advertising — Prepaid Wallet Credited ($${(settled.amountMicros / 1_000_000).toFixed(2)})`,
+              bodyText: `Your prepaid wallet was credited $${(settled.amountMicros / 1_000_000).toFixed(2)} via Looma Pay (${settled.providerRef}).`,
+              category: 'billing',
+            });
+          }
+
+          recordWebhookMetric(true);
+          res.json({
+            processed: true,
+            duplicate: settled.status === 'already_settled',
+            signatureVerified,
+            depositId: settled.depositId,
+            balanceAfterMicros: settled.balanceAfterMicros,
+          });
+          return;
+        }
+
+        if (!cleanAdvertiserId) {
+          res.status(404).json({ error: 'Deposit reference not found' });
+          return;
+        }
+      }
+
+      if (!cleanAdvertiserId || !parsedAmountMinor) {
+        res.status(400).json({ error: 'reference (matching a pending deposit) or advertiserId and amountMinor are required' });
+        return;
+      }
+
+      const amountMicros = parsedAmountMinor * 10_000;
+      const directOutcome = await withTransaction(db, async (tx) => {
+        const dup = await tx.queryOne('SELECT id FROM payment_transactions WHERE provider_event_id = ?', [cleanEventId]);
+        if (dup) return { duplicate: true as const };
 
         const wallet = await tx.queryOne<{ id: string; billing_email: string }>(
           `SELECT w.id, a.billing_email
            FROM advertiser_wallets w
            JOIN advertiser_accounts a ON a.id = w.advertiser_id
            WHERE w.advertiser_id = ?`,
-          [String(advertiserId)]
+          [cleanAdvertiserId]
         );
-        if (!wallet) {
-          return { notFound: true };
-        }
+        if (!wallet) return { notFound: true as const };
 
         await tx.execute(
           `INSERT INTO payment_transactions (id, provider, provider_event_id, transaction_type, amount_micros, currency, status, raw_payload_json)
-           VALUES (?, ?, ?, ?, ?, 'USD', 'verified', ?)`,
+           VALUES (?, 'looma_pay', ?, ?, ?, 'USD', 'verified', ?)`,
           [
             `ptx_${crypto.randomUUID().slice(0, 10)}`,
-            provider,
-            String(eventId),
+            cleanEventId,
             normalizedEventType,
             amountMicros,
-            JSON.stringify(req.body),
+            JSON.stringify(body),
           ]
         );
 
@@ -1031,34 +1225,34 @@ export function createPublicAndAuthRouter(db: DbClient): AppRouter {
            VALUES (?, ?, 'advertiser_wallet', ?, 'deposit', 'credit', ?, ?, 'USD', 'webhook', ?, ?)`,
           [
             `led_${crypto.randomUUID().slice(0, 12)}`,
-            `wh_${provider}_${eventId}`,
+            `wh_looma_pay_${cleanEventId}`,
             wallet.id,
             amountMicros,
             newBal,
-            String(eventId),
-            `Verified ${provider} webhook credit`,
+            cleanEventId,
+            `Verified Looma Pay webhook credit (${cleanEventId})`,
           ]
         );
 
-        return { duplicate: false, balanceAfterMicros: newBal, billingEmail: wallet.billing_email };
+        return { duplicate: false as const, balanceAfterMicros: newBal, billingEmail: wallet.billing_email };
       });
 
-      if ('notFound' in outcome && outcome.notFound) {
+      if ('notFound' in directOutcome) {
         res.status(404).json({ error: 'Advertiser wallet not found' });
         return;
       }
 
-      if ('billingEmail' in outcome && outcome.billingEmail && !outcome.duplicate) {
+      if (!directOutcome.duplicate && directOutcome.billingEmail) {
         await queueTransactionalEmail(db, {
-          to: outcome.billingEmail,
-          subject: `Looma Advertising — Prepaid Wallet Credited ($${Number(amountUsd).toFixed(2)})`,
-          bodyText: `Your prepaid wallet was credited $${Number(amountUsd).toFixed(2)} via ${provider} webhook (${eventId}).`,
+          to: directOutcome.billingEmail,
+          subject: `Looma Advertising — Prepaid Wallet Credited ($${(amountMicros / 1_000_000).toFixed(2)})`,
+          bodyText: `Your prepaid wallet was credited $${(amountMicros / 1_000_000).toFixed(2)} via Looma Pay webhook (${cleanEventId}).`,
           category: 'billing',
         });
       }
 
       recordWebhookMetric(true);
-      res.json({ processed: true, signatureVerified, ...outcome });
+      res.json({ processed: true, signatureVerified, ...directOutcome });
     } catch (error) {
       console.error('Webhook processing error:', error);
       res.status(500).json({ error: 'Webhook processing failed' });

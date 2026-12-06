@@ -5,6 +5,7 @@ export interface AuthUser {
   email: string;
   fullName: string;
   role: UserRole;
+  isSuperAdmin?: boolean;
 }
 
 const TOKEN_STORAGE_KEY = 'looma_ads_auth_token';

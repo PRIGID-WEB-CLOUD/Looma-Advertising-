@@ -2,9 +2,16 @@ import crypto from 'node:crypto';
 import { createAppRouter, type AppRouter, type Response } from '../http/router';
 import { AuthenticatedRequest, createAuthMiddleware, requireRole } from '../auth';
 import { withTransaction, type DbClient } from '../db/postgres';
-import { dispatchProviderPayout, queueTransactionalEmail } from '../security';
+import { queueTransactionalEmail } from '../security';
+import {
+  disburseLoomaPayPayout,
+  LoomaPayConfigError,
+  microsToMinorUnits,
+  type LoomaPayFetcher,
+} from '../modules/loomaPayClient';
 import { runScheduledJob, type ScheduledJobName } from '../jobs';
 import { getFeatureFlags } from '../modules/featureFlags';
+import { syncFinishedCampaigns, syncSingleCampaignCompletionInTx } from '../modules/campaignLifecycle';
 import { getOperationalMonitoringSnapshot } from '../modules/monitoring';
 import {
   isPlainObject,
@@ -14,13 +21,14 @@ import {
   validateTextLength,
 } from '../../src/lib/validation';
 
-export function createAdminRouter(db: DbClient): AppRouter {
+export function createAdminRouter(db: DbClient, loomaPayBinding?: LoomaPayFetcher): AppRouter {
   const router = createAppRouter();
   const requireAuth = createAuthMiddleware(db);
   router.use(requireAuth, requireRole('admin'));
 
   // GET /api/admin/overview
   router.get('/overview', async (_req: AuthenticatedRequest, res: Response) => {
+    await syncFinishedCampaigns(db);
     const totals = (await db.queryOne<Record<string, number>>(
       `SELECT
          (SELECT COUNT(*) FROM advertiser_accounts) AS total_advertisers,
@@ -239,6 +247,7 @@ export function createAdminRouter(db: DbClient): AppRouter {
 
   // GET /api/admin/moderation
   router.get('/moderation', async (_req: AuthenticatedRequest, res: Response) => {
+    await syncFinishedCampaigns(db);
     const campaigns = await db.query(
       `SELECT c.*, a.company_name, b.daily_budget_micros, b.total_budget_micros, b.max_bid_micros,
               adv.format AS ad_format, crt.id AS creative_id, crt.title AS creative_title,
@@ -530,6 +539,10 @@ export function createAdminRouter(db: DbClient): AppRouter {
           `${camp.name} was marked ${decision}: ${String(reason)}`,
         ]
       );
+
+      if (decision === 'approved') {
+        await syncSingleCampaignCompletionInTx(tx, camp.id, nowIso);
+      }
     });
 
     res.json({ updated: true, campaignId: camp.id, decision });
@@ -793,26 +806,35 @@ export function createAdminRouter(db: DbClient): AppRouter {
       return;
     }
 
-    let transferInfo: { mode: 'live' | 'sandbox'; transferRef: string } | null = null;
+    let transferInfo: { transferRef: string; status: string } | null = null;
     try {
-      transferInfo = await dispatchProviderPayout({
-        payoutMethod: wdr.payout_method,
-        destination: wdr.payout_destination,
-        amountUsd: amountMicros / 1_000_000,
-        withdrawalId: wdr.id,
-      });
+      transferInfo = await disburseLoomaPayPayout(
+        {
+          withdrawalId: wdr.id,
+          idempotencyKey: `payout_${wdr.id}`,
+          amountMinor: microsToMinorUnits(amountMicros),
+          currency: 'USD',
+          payoutMethod: wdr.payout_method,
+          destination: wdr.payout_destination,
+          reason: 'Looma Advertising Publisher Settlement',
+          metadata: {
+            publisherId: wdr.publisher_id,
+          },
+        },
+        { serviceBinding: loomaPayBinding }
+      );
     } catch (err) {
       await db.execute(
         `UPDATE withdrawals SET status = 'pending', processed_at = NULL WHERE id = ? AND status = 'approved'`,
         [wdr.id]
       );
-      res.status(502).json({
-        error: err instanceof Error ? err.message : 'Payout provider dispatch failed',
+      res.status(err instanceof LoomaPayConfigError ? 503 : 502).json({
+        error: err instanceof Error ? err.message : 'Looma Pay payout disbursement failed',
       });
       return;
     }
 
-    const finalNotes = `${notes || 'Payout settled'} [${transferInfo.mode.toUpperCase()} Ref: ${transferInfo.transferRef}]`.trim();
+    const finalNotes = `${notes || 'Payout settled'} [LOOMA_PAY Ref: ${transferInfo.transferRef}]`.trim();
     const settledIso = new Date().toISOString();
 
     await withTransaction(db, async (tx) => {
@@ -866,7 +888,7 @@ export function createAdminRouter(db: DbClient): AppRouter {
     res.json({
       updated: true,
       decision,
-      payoutMode: transferInfo?.mode ?? null,
+      payoutProvider: 'looma_pay',
       transferRef: transferInfo?.transferRef ?? null,
     });
   });

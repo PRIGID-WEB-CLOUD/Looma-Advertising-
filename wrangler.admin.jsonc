@@ -25,5 +25,11 @@
       "binding": "HYPERDRIVE",
       "id": "42733ba1ed544ceb9ab1d29b0b6d0b5e"
     }
+  ],
+  "services": [
+    {
+      "binding": "LOOMA_PAY",
+      "service": "looma-pay"
+    }
   ]
 }

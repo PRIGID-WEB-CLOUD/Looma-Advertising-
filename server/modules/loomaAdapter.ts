@@ -10,6 +10,7 @@ import {
   signTrackingToken,
 } from '../engine';
 import { reserveBudgetForRequest, type ReserveBudgetResult } from './budgetReservations';
+import { syncFinishedCampaigns } from './campaignLifecycle';
 import { isPublisherEligibleForDelivery } from './featureFlags';
 
 let fallbackLoomaSsoSecret: string | null = null;
@@ -372,6 +373,7 @@ export async function selectLoomaFeedAds(
   fallbackBehavior: 'skip_slot_continue_feed';
   decisions: LoomaFeedAdDecision[];
 }> {
+  await syncFinishedCampaigns(db);
   const ipHash = hashIp(params.clientIp);
   const sessionHash = hashIp(params.sessionId || `${params.clientIp}:${params.userAgent}`);
   const twoHoursAgoIso = new Date(Date.now() - 2 * 3600_000).toISOString();

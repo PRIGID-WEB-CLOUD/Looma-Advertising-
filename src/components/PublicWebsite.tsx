@@ -1068,7 +1068,7 @@ export const PublicWebsite: React.FC<PublicWebsiteProps> = ({
                         </h2>
                         <p className="text-slate-600 dark:text-slate-300 font-medium leading-relaxed">
                           No subscription charges or minimum monthly retainers. Fund your prepaid advertiser wallet via
-                          Paystack, Flutterwave, Stripe, or bank transfer and bid across six transparent billing models.
+                          Looma Pay and bid across six transparent billing models.
                         </p>
                       </div>
 

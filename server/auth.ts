@@ -23,6 +23,18 @@ export function getTrackingSecret(): string {
   return fallbackTrackingSecret;
 }
 
+export const SUPER_ADMIN_USER_ID = 'usr_admin_1';
+export const SUPER_ADMIN_EMAIL = 'prigidwebcloud@gmail.com';
+
+export function isSuperAdminAuth(
+  auth: { userId?: string; id?: string; email?: string; role?: string } | null | undefined
+): boolean {
+  if (!auth || auth.role !== 'admin') return false;
+  const uid = auth.userId ?? auth.id;
+  const email = typeof auth.email === 'string' ? auth.email.trim().toLowerCase() : '';
+  return uid === SUPER_ADMIN_USER_ID || email === SUPER_ADMIN_EMAIL;
+}
+
 export interface SessionPayload {
   userId: string;
   email: string;
@@ -135,11 +147,12 @@ export async function authenticateBearerToken(db: DbClient, authorizationHeader:
 
   const userRow = await db.queryOne<{
     id: string;
+    email: string;
     status: string;
     token_valid_after: number;
     role: 'advertiser' | 'publisher' | 'admin';
   }>(
-    `SELECT u.id, u.status, u.token_valid_after, r.name AS role
+    `SELECT u.id, u.email, u.status, u.token_valid_after, r.name AS role
      FROM users u
      JOIN roles r ON r.id = u.role_id
      WHERE u.id = ?`,
@@ -159,7 +172,14 @@ export async function authenticateBearerToken(db: DbClient, authorizationHeader:
     return { ok: false, status: 401, error: 'Session invalidated after security update. Please sign in again.' };
   }
 
-  return { ok: true, session, rawToken: token };
+  return {
+    ok: true,
+    session: {
+      ...session,
+      email: userRow.email || session.email,
+    },
+    rawToken: token,
+  };
 }
 
 export function createAuthMiddleware(db: DbClient) {

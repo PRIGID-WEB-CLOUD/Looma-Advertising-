@@ -1,16 +1,19 @@
 import { Hono } from 'hono';
 import { cors } from 'hono/cors';
 import { POSTGRES_SCHEMA_DDL } from '../server/db/drizzle-schema';
-import { createPostgresClientDb, type DbClient } from '../server/db/postgres';
+import { createPostgresClientDb, ensurePostgresSchemaUpgrades, type DbClient } from '../server/db/postgres';
 import { runScheduledJob } from '../server/jobs';
 import { getFeatureFlags } from '../server/modules/featureFlags';
 import { createAdDeliveryRouter, getPublisherSdkScript, type AdEventQueueMessage } from '../server/routes/adDelivery';
 import { createAdvertiserRouter } from '../server/routes/advertiser';
+import { verifyLoomaAdapterAuth } from '../server/modules/loomaAdapter';
 import { createLoomaIntegrationRouter } from '../server/routes/loomaIntegration';
+import { createLoomaServeRouter } from '../server/routes/loomaServe';
 import { createPublicAndAuthRouter } from '../server/routes/publicAndAuth';
 import { createPublisherRouter } from '../server/routes/publisher';
 import { FX_RATES } from '../server/security';
 import { seedDatabaseIfEmpty } from '../server/seed';
+import { ensureSuperAdminOneMillionDeposits } from '../server/modules/superAdminDeposit';
 import { executeAppRouterOnHono } from './honoBridge';
 import { createR2MediaStorage } from './r2Storage';
 
@@ -19,44 +22,39 @@ export interface WorkerEnv {
   MEDIA_BUCKET: R2Bucket;
   EVENT_QUEUE: Queue<AdEventQueueMessage>;
   HYPERDRIVE?: Hyperdrive;
+  LOOMA_PAY?: Fetcher;
   DATABASE_URL?: string;
+  PUBLIC_APP_URL?: string;
   ADMIN_ORIGIN?: string;
   ADMIN_PASSCODE?: string;
   LOOMA_SESSION_SECRET?: string;
   LOOMA_TRACKING_SECRET?: string;
   LOOMA_SSO_SHARED_SECRET?: string;
   LOOMA_ADAPTER_KEY?: string;
-  PAYSTACK_SECRET_KEY?: string;
-  PAYSTACK_WEBHOOK_SECRET?: string;
-  FLUTTERWAVE_SECRET_KEY?: string;
-  FLUTTERWAVE_WEBHOOK_HASH?: string;
-  STRIPE_SECRET_KEY?: string;
-  STRIPE_WEBHOOK_SECRET?: string;
+  LOOMA_PAY_BASE_URL?: string;
+  LOOMA_PAY_SYSTEM_KEY?: string;
+  LOOMA_PAY_WEBHOOK_SECRET?: string;
   EMAIL_WEBHOOK_URL?: string;
   EMAIL_API_KEY?: string;
   EMAIL_FROM?: string;
-  ALLOW_SANDBOX_DEPOSITS?: string;
   ALLOW_SANDBOX_VERIFICATION?: string;
 }
 
 const ENV_STRING_KEYS: Array<keyof WorkerEnv> = [
   'DATABASE_URL',
+  'PUBLIC_APP_URL',
   'ADMIN_ORIGIN',
   'ADMIN_PASSCODE',
   'LOOMA_SESSION_SECRET',
   'LOOMA_TRACKING_SECRET',
   'LOOMA_SSO_SHARED_SECRET',
   'LOOMA_ADAPTER_KEY',
-  'PAYSTACK_SECRET_KEY',
-  'PAYSTACK_WEBHOOK_SECRET',
-  'FLUTTERWAVE_SECRET_KEY',
-  'FLUTTERWAVE_WEBHOOK_HASH',
-  'STRIPE_SECRET_KEY',
-  'STRIPE_WEBHOOK_SECRET',
+  'LOOMA_PAY_BASE_URL',
+  'LOOMA_PAY_SYSTEM_KEY',
+  'LOOMA_PAY_WEBHOOK_SECRET',
   'EMAIL_WEBHOOK_URL',
   'EMAIL_API_KEY',
   'EMAIL_FROM',
-  'ALLOW_SANDBOX_DEPOSITS',
   'ALLOW_SANDBOX_VERIFICATION',
 ];
 
@@ -106,10 +104,13 @@ async function openWorkerDb(env: Partial<WorkerEnv>): Promise<DbClient> {
         await db.exec(POSTGRES_SCHEMA_DDL);
         await seedDatabaseIfEmpty(db);
       }
+      await ensurePostgresSchemaUpgrades(db);
     } catch {
       await db.exec(POSTGRES_SCHEMA_DDL);
+      await ensurePostgresSchemaUpgrades(db);
       await seedDatabaseIfEmpty(db);
     }
+    await ensureSuperAdminOneMillionDeposits(db);
     isolateBootstrappedKey = connStr;
   }
   return db;
@@ -138,7 +139,7 @@ export function createWorkerApp() {
   app.onError((err, c) => {
     const path = new URL(c.req.url).pathname;
     console.error(`[worker] Unhandled error on ${path}:`, err);
-    if (path.startsWith('/api') || path.startsWith('/sdk')) {
+    if (path.startsWith('/api') || path.startsWith('/sdk') || path.startsWith('/ads')) {
       const errObj = err as { status?: number; message?: string };
       const status = typeof errObj?.status === 'number' && errObj.status >= 400 && errObj.status < 600 ? errObj.status : 500;
       const message =
@@ -163,6 +164,7 @@ export function createWorkerApp() {
         r2MediaBucket: Boolean(c.env?.MEDIA_BUCKET),
         eventQueue: Boolean(c.env?.EVENT_QUEUE),
         hyperdrive: Boolean(c.env?.HYPERDRIVE),
+        loomaPayService: Boolean(c.env?.LOOMA_PAY),
         databaseConfigured: Boolean(resolveWorkerConnectionString(c.env || {})),
       },
     });
@@ -172,7 +174,8 @@ export function createWorkerApp() {
     return c.json({ baseCurrency: 'USD', rates: FX_RATES });
   });
 
-  // Serve creative media stored in Cloudflare R2 bucket (`looma-ads-media`)
+  // Serve creative media stored in Cloudflare R2 bucket (`looma-ads-media`) with public read CORS
+  app.use('/api/media/*', cors({ origin: '*', allowMethods: ['GET', 'HEAD', 'OPTIONS'], allowHeaders: ['Content-Type'] }));
   app.get('/api/media/:filename', async (c) => {
     const rawName = String(c.req.param('filename') || '');
     if (!/^[a-zA-Z0-9._-]+$/.test(rawName)) {
@@ -195,6 +198,8 @@ export function createWorkerApp() {
       status: 200,
       headers: {
         'Content-Type': obj.contentType || fallbackMime,
+        'Access-Control-Allow-Origin': '*',
+        'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS',
         'X-Content-Type-Options': 'nosniff',
         'Cache-Control': 'public, max-age=31536000, immutable',
       },
@@ -203,6 +208,14 @@ export function createWorkerApp() {
 
   // Public cross-origin ad delivery & Looma adapter routes
   app.use('/api/v1/looma/*', cors({ origin: '*' }));
+  app.use(
+    '/ads/*',
+    cors({
+      origin: '*',
+      allowMethods: ['GET', 'POST', 'OPTIONS'],
+      allowHeaders: ['Content-Type', 'Authorization', 'X-Looma-Adapter-Key'],
+    })
+  );
   app.use('/api/v1/ad/*', cors({ origin: '*' }));
   app.use('/sdk/*', cors({ origin: '*' }));
 
@@ -240,6 +253,23 @@ export function createWorkerApp() {
     return res ?? c.json({ error: 'API endpoint not found' }, 404);
   });
 
+  app.all('/ads/*', async (c) => {
+    const headerKey = c.req.header('x-looma-adapter-key')?.trim();
+    const authHeader = c.req.header('authorization')?.trim();
+    const bearerKey =
+      authHeader && authHeader.toLowerCase().startsWith('bearer ') ? authHeader.slice(7).trim() : undefined;
+    if (!verifyLoomaAdapterAuth(headerKey || bearerKey)) {
+      return c.json(
+        { error: 'Unauthorized: provide a valid LOOMA_ADAPTER_KEY via X-Looma-Adapter-Key or Authorization Bearer header' },
+        401
+      );
+    }
+    const res = await withWorkerDb(c.env, async (db) =>
+      executeAppRouterOnHono(c, '/ads', createLoomaServeRouter(db))
+    );
+    return res ?? c.json({ error: 'Ads endpoint not found' }, 404);
+  });
+
   app.all('/api/v1/ad/*', async (c) => {
     const execCtx = (() => {
       try {
@@ -261,7 +291,11 @@ export function createWorkerApp() {
   app.all('/api/advertiser/*', async (c) => {
     c.header('Cache-Control', 'no-store');
     const res = await withWorkerDb(c.env, async (db) =>
-      executeAppRouterOnHono(c, '/api/advertiser', createAdvertiserRouter(db, createR2MediaStorage(c.env.MEDIA_BUCKET)))
+      executeAppRouterOnHono(
+        c,
+        '/api/advertiser',
+        createAdvertiserRouter(db, createR2MediaStorage(c.env.MEDIA_BUCKET), c.env?.LOOMA_PAY)
+      )
     );
     return res ?? c.json({ error: 'API endpoint not found' }, 404);
   });

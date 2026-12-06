@@ -11,8 +11,10 @@ import { createPublisherRouter } from './server/routes/publisher';
 import { createAdminRouter } from './server/routes/admin';
 import { createPublicAndAuthRouter } from './server/routes/publicAndAuth';
 import { createLoomaIntegrationRouter } from './server/routes/loomaIntegration';
+import { createLoomaServeRouter } from './server/routes/loomaServe';
 import { startBackgroundScheduler } from './server/jobs';
 import { getFeatureFlags } from './server/modules/featureFlags';
+import { ensureSuperAdminOneMillionDeposits } from './server/modules/superAdminDeposit';
 
 const MEDIA_EXT_TO_MIME: Record<string, string> = {
   '.jpg': 'image/jpeg',
@@ -30,6 +32,7 @@ async function startServer() {
 
   const db = await getDb();
   await seedDatabaseIfEmpty(db);
+  await ensureSuperAdminOneMillionDeposits(db);
   startBackgroundScheduler(db);
 
   app.set('trust proxy', 1);
@@ -48,7 +51,15 @@ async function startServer() {
     })
   );
 
-  // Serve uploaded ad creative media assets from confined storage directory
+  // Serve uploaded ad creative media assets from confined storage directory with public read CORS
+  app.use(
+    '/api/media',
+    cors({
+      origin: '*',
+      methods: ['GET', 'HEAD', 'OPTIONS'],
+      allowedHeaders: ['Content-Type'],
+    })
+  );
   app.get('/api/media/:filename', (req, res) => {
     const rawName = String(req.params.filename || '');
     if (!/^[a-zA-Z0-9._-]+$/.test(rawName)) {
@@ -68,6 +79,7 @@ async function startServer() {
       return;
     }
     res.setHeader('Content-Type', mimeType);
+    res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
     res.sendFile(resolvedPath);
@@ -75,6 +87,15 @@ async function startServer() {
 
   // Dedicated Looma first-party publisher adapter & SSO exchange contract
   app.use('/api/v1/looma', cors({ origin: '*' }), createLoomaIntegrationRouter(db));
+  app.use(
+    '/ads',
+    cors({
+      origin: '*',
+      methods: ['GET', 'POST', 'OPTIONS'],
+      allowedHeaders: ['Content-Type', 'Authorization', 'X-Looma-Adapter-Key'],
+    }),
+    createLoomaServeRouter(db)
+  );
 
   // Public ad-serving endpoints (enforces first-party vs third-party feature flags per placement)
   app.use('/api/v1/ad', cors({ origin: '*' }), createAdDeliveryRouter(db));
@@ -131,14 +152,17 @@ async function startServer() {
     });
   });
 
-  // Never let unmatched /api/* requests fall through to Vite/SPA HTML fallback
+  // Never let unmatched /api/* or /ads/* requests fall through to Vite/SPA HTML fallback
   app.use('/api', (_req, res) => {
     res.status(404).json({ error: 'API endpoint not found' });
+  });
+  app.use('/ads', (_req, res) => {
+    res.status(404).json({ error: 'Ads endpoint not found' });
   });
 
   // Always return JSON errors for API routes instead of Express HTML error pages
   app.use((err: unknown, req: express.Request, res: express.Response, next: express.NextFunction) => {
-    if (req.path.startsWith('/api') || req.path.startsWith('/sdk')) {
+    if (req.path.startsWith('/api') || req.path.startsWith('/sdk') || req.path.startsWith('/ads')) {
       const errObj = err as { type?: string; status?: number; statusCode?: number; message?: string };
       if (errObj?.type === 'entity.parse.failed' || err instanceof SyntaxError) {
         res.status(400).json({ error: 'Invalid JSON request payload' });

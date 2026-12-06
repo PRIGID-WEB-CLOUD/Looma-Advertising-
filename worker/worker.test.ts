@@ -7,7 +7,8 @@ import { getDb } from '../server/db';
 import { seedDatabaseIfEmpty } from '../server/seed';
 import { createAdvertiserRouter } from '../server/routes/advertiser';
 import { createPublicAndAuthRouter } from '../server/routes/publicAndAuth';
-import { initializeProviderDeposit, isLiveProviderCredential } from '../server/security';
+import { createLoomaPayCheckout, signLoomaPayWebhookPayload } from '../server/modules/loomaPayClient';
+import { startMockLoomaPayServer } from '../server/modules/loomaPayTestHelper';
 import { executeAppRouterOnHono } from './honoBridge';
 import { createR2MediaStorage } from './r2Storage';
 import { createAdminWorkerApp } from './admin';
@@ -84,25 +85,28 @@ test('Hono bridge executes AppRouter routes, preserves rawBody for HMAC, and han
   });
   assert.equal(badJsonRes.status, 400);
 
-  // Verify rawBody preservation for Paystack webhook HMAC verification
+  // Verify rawBody preservation for Looma Pay webhook HMAC-SHA256 verification
   const advRow = await db.queryOne<{ id: string }>('SELECT id FROM advertiser_accounts LIMIT 1');
   assert.ok(advRow);
-  const prevSecret = process.env.PAYSTACK_WEBHOOK_SECRET;
-  process.env.PAYSTACK_WEBHOOK_SECRET = 'cf-worker-paystack-secret';
+  const prevSecret = process.env.LOOMA_PAY_WEBHOOK_SECRET;
+  process.env.LOOMA_PAY_WEBHOOK_SECRET = 'cf-worker-looma-pay-secret';
   try {
     const payload = JSON.stringify({
-      eventId: `wh_${crypto.randomUUID().slice(0, 8)}`,
-      advertiserId: advRow.id,
-      amountUsd: 25,
-      eventType: 'charge.success',
+      id: `wh_${crypto.randomUUID().slice(0, 8)}`,
+      type: 'payment.succeeded',
+      data: {
+        advertiserId: advRow.id,
+        amountMinor: 2500,
+        currency: 'USD',
+      },
     });
-    const sig = crypto.createHmac('sha512', process.env.PAYSTACK_WEBHOOK_SECRET).update(payload).digest('hex');
+    const { signatureHeader } = signLoomaPayWebhookPayload(payload, process.env.LOOMA_PAY_WEBHOOK_SECRET);
 
-    const webhookRes = await hono.request('http://localhost/api/webhooks/payments/paystack', {
+    const webhookRes = await hono.request('http://localhost/api/webhooks/payments/looma_pay', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        'x-paystack-signature': sig,
+        'x-looma-signature': signatureHeader,
       },
       body: payload,
     });
@@ -110,8 +114,8 @@ test('Hono bridge executes AppRouter routes, preserves rawBody for HMAC, and han
     const webhookJson = (await webhookRes.json()) as { processed: boolean; duplicate?: boolean };
     assert.equal(webhookJson.processed, true);
   } finally {
-    if (prevSecret !== undefined) process.env.PAYSTACK_WEBHOOK_SECRET = prevSecret;
-    else delete process.env.PAYSTACK_WEBHOOK_SECRET;
+    if (prevSecret !== undefined) process.env.LOOMA_PAY_WEBHOOK_SECRET = prevSecret;
+    else delete process.env.LOOMA_PAY_WEBHOOK_SECRET;
     await db.close();
   }
 });
@@ -171,7 +175,11 @@ test('Worker Hono app serves /api/health, R2 /api/media/:filename, and /admin re
   const mediaRes = await app.fetch(new Request('https://looma-ads.workers.dev/api/media/creative_test.png'), env);
   assert.equal(mediaRes.status, 200);
   assert.equal(mediaRes.headers.get('content-type'), 'image/png');
+  assert.equal(mediaRes.headers.get('access-control-allow-origin'), '*');
   assert.equal(mediaRes.headers.get('x-content-type-options'), 'nosniff');
+
+  const serveUnauth = await app.fetch(new Request('https://looma-ads.workers.dev/ads/serve'), env);
+  assert.equal(serveUnauth.status, 401);
 
   const adminBlockedUiRes = await app.fetch(new Request('https://looma-ads.workers.dev/admin'), env);
   assert.equal(adminBlockedUiRes.status, 404);
@@ -249,26 +257,30 @@ test('Worker queue consumer and scheduled handler handle unconfigured DB gracefu
   assert.equal(acked, true);
 });
 
-test('isLiveProviderCredential treats demo keys as sandbox and live keys as live', async () => {
-  assert.equal(isLiveProviderCredential(undefined), false);
-  assert.equal(isLiveProviderCredential('sk_demo_paystack_12345'), false);
-  assert.equal(isLiveProviderCredential('FLWSECK_DEMO_12345'), false);
-  assert.equal(isLiveProviderCredential('demo_key_123'), false);
-  assert.equal(isLiveProviderCredential('sk_live_actual_provider_key'), true);
-
-  const prevPs = process.env.PAYSTACK_SECRET_KEY;
-  process.env.PAYSTACK_SECRET_KEY = 'sk_demo_paystack_test_placeholder';
+test('Worker LOOMA_PAY Service Binding initializes system checkout without requiring LOOMA_PAY_BASE_URL', async () => {
+  const mockLp = await startMockLoomaPayServer();
+  const prevKey = process.env.LOOMA_PAY_SYSTEM_KEY;
+  const prevUrl = process.env.LOOMA_PAY_BASE_URL;
+  process.env.LOOMA_PAY_SYSTEM_KEY = mockLp.systemKey;
+  delete process.env.LOOMA_PAY_BASE_URL;
   try {
-    const res = await initializeProviderDeposit({
-      provider: 'paystack',
-      amountUsd: 50,
-      email: 'advertiser@example.com',
-      reference: 'dep_demo_1',
-    });
-    assert.equal(res.mode, 'sandbox');
-    assert.equal(res.status, 'completed');
+    const res = await createLoomaPayCheckout(
+      {
+        reference: 'dep_worker_binding_1',
+        amountMinor: 5000,
+        currency: 'USD',
+        email: 'advertiser@example.com',
+        callbackUrl: 'https://looma-ads.prigidcollection.workers.dev/?loomaPayRef=dep_worker_binding_1',
+      },
+      { serviceBinding: mockLp.createServiceBinding() }
+    );
+    assert.equal(res.reference, 'dep_worker_binding_1');
+    assert.ok(res.checkoutUrl.startsWith('https://looma-pay.test/checkout/'));
   } finally {
-    if (prevPs !== undefined) process.env.PAYSTACK_SECRET_KEY = prevPs;
-    else delete process.env.PAYSTACK_SECRET_KEY;
+    if (prevKey !== undefined) process.env.LOOMA_PAY_SYSTEM_KEY = prevKey;
+    else delete process.env.LOOMA_PAY_SYSTEM_KEY;
+    if (prevUrl !== undefined) process.env.LOOMA_PAY_BASE_URL = prevUrl;
+    else delete process.env.LOOMA_PAY_BASE_URL;
+    await mockLp.close();
   }
 });

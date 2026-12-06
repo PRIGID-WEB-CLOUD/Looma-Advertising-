@@ -1,9 +1,10 @@
 import crypto from 'node:crypto';
 import { createAppRouter, type AppRouter, type Response } from '../http/router';
-import { AuthenticatedRequest, createAuthMiddleware, requireRole } from '../auth';
+import { AuthenticatedRequest, createAuthMiddleware, isSuperAdminAuth, requireRole } from '../auth';
 import { withTransaction, type DbClient } from '../db/postgres';
 import { verifyDomainOwnershipLive } from '../security';
 import { getFeatureFlags } from '../modules/featureFlags';
+import { ensureSuperAdminPublisherAccount } from '../modules/superAdminAccounts';
 import {
   asTrimmedString,
   validateDimensions,
@@ -21,8 +22,17 @@ export function createPublisherRouter(db: DbClient): AppRouter {
   router.use(requireAuth, requireRole('publisher', 'admin'));
 
   async function resolvePublisherId(req: AuthenticatedRequest): Promise<string | null> {
-    if (req.auth?.role === 'admin' && typeof req.query.publisherId === 'string') {
-      return req.query.publisherId;
+    if (
+      req.auth?.role === 'admin' &&
+      typeof req.query.publisherId === 'string' &&
+      req.query.publisherId.trim().length > 0
+    ) {
+      return req.query.publisherId.trim();
+    }
+    if (isSuperAdminAuth(req.auth)) {
+      return ensureSuperAdminPublisherAccount(db, {
+        userId: req.auth!.userId,
+      });
     }
     const row = await db.queryOne<{ id: string }>(
       'SELECT id FROM publisher_accounts WHERE user_id = ?',
@@ -660,7 +670,7 @@ export function createPublisherRouter(db: DbClient): AppRouter {
         return { error: 'Publisher wallet not found' };
       }
 
-      const method = String(payoutMethod || pub.payout_method_type || 'bank_transfer');
+      const method = String(payoutMethod || pub.payout_method_type || 'looma_pay');
       const destination = String(payoutDestination || pub.payout_destination || '').trim();
       if (!destination) {
         return { error: 'Please configure a payout destination before requesting withdrawal' };

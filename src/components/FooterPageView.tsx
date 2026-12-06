@@ -558,7 +558,7 @@ export const FooterPageView: React.FC<FooterPageViewProps> = ({
                 </h2>
                 <p>
                   At initial launch, Looma Advertising operates exclusively on prepaid advertiser wallets funded via
-                  Paystack, Flutterwave, Stripe, or international bank transfer with idempotent verified webhooks.
+                  Looma Pay with signed, idempotent system webhooks.
                   Postpaid credit accounts are disabled so advertisers maintain strict spending certainty.
                 </p>
               </section>
@@ -604,8 +604,8 @@ export const FooterPageView: React.FC<FooterPageViewProps> = ({
                   a: 'Looma controls organic feed rendering while LOOMA ADS controls ad selection and billing. The integration contract enforces a 450 ms client timeout with fail-open behavior so normal feed rendering continues without interruption.',
                 },
                 {
-                  q: 'Which payment providers are supported for funding prepaid wallets?',
-                  a: 'Advertisers can deposit funds through Paystack, Flutterwave, Stripe, or bank transfer. All webhook notifications are verified cryptographically with HMAC signatures and processed idempotently.',
+                  q: 'Which payment rail is supported for funding prepaid wallets?',
+                  a: 'Advertisers deposit prepaid funds exclusively through Looma Pay. All payment webhooks are verified cryptographically with HMAC-SHA256 signatures and processed idempotently.',
                 },
                 {
                   q: 'How are duplicate clicks and automated bots handled?',
@@ -870,8 +870,8 @@ export const FooterPageView: React.FC<FooterPageViewProps> = ({
                   <div className="mt-1 font-semibold text-slate-900 dark:text-white">Within 1 Business Day</div>
                 </div>
                 <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900">
-                  <div className="text-slate-500 dark:text-slate-400">Payment Settlement Rails</div>
-                  <div className="mt-1 font-semibold text-slate-900 dark:text-white">Paystack, Flutterwave, SWIFT</div>
+                  <div className="text-slate-500 dark:text-slate-400">Payment Settlement Rail</div>
+                  <div className="mt-1 font-semibold text-slate-900 dark:text-white">Looma Pay</div>
                 </div>
                 <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900">
                   <div className="text-slate-500 dark:text-slate-400">Data Rights Requests</div>
@@ -1210,7 +1210,7 @@ export const FooterPageView: React.FC<FooterPageViewProps> = ({
                 </h2>
                 <p>
                   All campaigns on Looma Advertising operate exclusively on prepaid funds deposited in advance through
-                  Paystack, Flutterwave, Stripe, or bank transfer. Postpaid credit lines and invoiced net terms are not
+                  Looma Pay. Postpaid credit lines and invoiced net terms are not
                   offered in the initial launch release.
                 </p>
               </section>

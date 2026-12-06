@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { type DbClient, withTransaction } from './db/postgres';
 import { releaseExpiredReservationsInTx } from './modules/budgetReservations';
+import { syncFinishedCampaigns } from './modules/campaignLifecycle';
 
 /**
  * Persistent DB-backed sliding-window rate limiter so request limits survive
@@ -70,8 +71,9 @@ export async function runScheduledJob(
           'UPDATE campaign_budgets SET spent_today_micros = 0, updated_at = ? WHERE spent_today_micros > 0',
           [nowIso]
         );
-        affectedCount = res.rowCount;
-        summary = `Reset daily spend counters for ${affectedCount} active campaign budget(s).`;
+        const finished = await syncFinishedCampaigns(tx, nowIso);
+        affectedCount = res.rowCount + finished.finishedCount;
+        summary = `Reset daily spend counters for ${res.rowCount} active campaign budget(s) and marked ${finished.finishedCount} expired/exhausted campaign(s) as finished.`;
       } else if (jobName === 'publisher_earnings_settlement') {
         const wallets = await tx.query<{
           id: string;
@@ -137,9 +139,10 @@ export async function runScheduledJob(
         summary = `Purged ${affectedCount} expired auth/revoked tokens, SSO nonces, and stale rate-limit buckets.`;
       } else if (jobName === 'release_expired_reservations') {
         const rel = await releaseExpiredReservationsInTx(tx);
-        affectedCount = rel.releasedCount;
+        const finished = await syncFinishedCampaigns(tx, nowIso);
+        affectedCount = rel.releasedCount + finished.finishedCount;
         const dollars = (rel.totalReleasedMicros / 1_000_000).toFixed(2);
-        summary = `Released ${rel.releasedCount} expired budget reservation(s) totaling $${dollars} back to advertiser prepaid wallets.`;
+        summary = `Released ${rel.releasedCount} expired budget reservation(s) totaling $${dollars} back to advertiser prepaid wallets; marked ${finished.finishedCount} campaign(s) finished.`;
       }
 
       await tx.execute(

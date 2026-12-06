@@ -46,6 +46,9 @@ export const App: React.FC = () => {
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [advTab, setAdvTab] = useState<AdvTab>(() => (readStoredString('looma_ads_adv_tab') as AdvTab) || 'overview');
   const [pubTab, setPubTab] = useState<PubTab>(() => (readStoredString('looma_ads_pub_tab') as PubTab) || 'overview');
+  const [superAdminWorkspace, setSuperAdminWorkspace] = useState<'advertiser' | 'publisher'>(() =>
+    readStoredString('looma_ads_super_admin_workspace') === 'publisher' ? 'publisher' : 'advertiser'
+  );
   const [accountModal, setAccountModal] = useState<{ open: boolean; section: AccountSection }>({
     open: false,
     section: 'profile',
@@ -76,6 +79,10 @@ export const App: React.FC = () => {
   }, [pubTab]);
 
   useEffect(() => {
+    writeStoredString('looma_ads_super_admin_workspace', superAdminWorkspace);
+  }, [superAdminWorkspace]);
+
+  useEffect(() => {
     setUnauthorizedHandler(() => {
       setUser(null);
       setAccountModal((prev) => ({ ...prev, open: false }));
@@ -94,7 +101,7 @@ export const App: React.FC = () => {
     apiRequest<{ profile?: AuthUser; preferences?: { preferredCurrency?: string } }>('/api/auth/account')
       .then((acc) => {
         if (cancelled) return;
-        if (!acc.profile || acc.profile.role === 'admin') {
+        if (!acc.profile || (acc.profile.role === 'admin' && !acc.profile.isSuperAdmin)) {
           setAuthToken(null);
           setUser(null);
           return;
@@ -104,6 +111,7 @@ export const App: React.FC = () => {
           email: acc.profile.email,
           fullName: acc.profile.fullName,
           role: acc.profile.role,
+          isSuperAdmin: Boolean(acc.profile.isSuperAdmin),
         });
         if (acc.preferences?.preferredCurrency) {
           setDisplayCurrency(acc.preferences.preferredCurrency);
@@ -137,9 +145,9 @@ export const App: React.FC = () => {
   }, []);
 
   function handleAuthenticated(token: string, nextUser: AuthUser) {
-    if (nextUser.role === 'admin') {
+    if (nextUser.role === 'admin' && !nextUser.isSuperAdmin) {
       setAuthToken(null);
-      setAuthError('Administrator accounts must sign in via the standalone Looma Admin console.');
+      setAuthError('Administrator accounts cannot sign in through the advertiser and publisher portal. Only the Super Admin can sign in here.');
       return;
     }
     setAuthToken(token);
@@ -209,10 +217,14 @@ export const App: React.FC = () => {
     );
   }
 
+  const activeWorkspace: 'advertiser' | 'publisher' =
+    user.role === 'admin' ? superAdminWorkspace : user.role === 'publisher' ? 'publisher' : 'advertiser';
+
   return (
     <div className="min-h-screen flex overflow-x-clip bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100">
       <WorkspaceSidebar
         user={user}
+        activeWorkspace={activeWorkspace}
         isDark={isDark}
         collapsed={sidebarCollapsed}
         mobileOpen={mobileSidebarOpen}
@@ -223,6 +235,7 @@ export const App: React.FC = () => {
         onToggleTheme={() => setIsDark((d) => !d)}
         onSelectAdvTab={setAdvTab}
         onSelectPubTab={setPubTab}
+        onSelectSuperAdminWorkspace={setSuperAdminWorkspace}
         onOpenSupportPrivacy={(mode) => setSupportModal({ open: true, mode })}
         onSignOut={handleSignOut}
       />
@@ -256,7 +269,9 @@ export const App: React.FC = () => {
             </span>
             <span className="hidden sm:inline text-slate-300 dark:text-slate-700" aria-hidden="true">/</span>
             <span className="font-medium text-slate-900 dark:text-white truncate text-sm sm:text-xs">
-              {user.role.charAt(0).toUpperCase() + user.role.slice(1)} Workspace
+              {user.role === 'admin'
+                ? `Super Admin · ${activeWorkspace === 'advertiser' ? 'Advertiser' : 'Publisher'} Workspace`
+                : `${user.role.charAt(0).toUpperCase() + user.role.slice(1)} Workspace`}
             </span>
           </div>
 
@@ -280,8 +295,8 @@ export const App: React.FC = () => {
         </header>
 
         <main key={currencyVersion} className="flex-1 min-w-0 p-4 sm:p-6 lg:p-8 max-w-7xl w-full mx-auto">
-          {user.role === 'advertiser' && <AdvertiserWorkspace activeTab={advTab} onTabChange={setAdvTab} />}
-          {user.role === 'publisher' && <PublisherWorkspace activeTab={pubTab} onTabChange={setPubTab} />}
+          {activeWorkspace === 'advertiser' && <AdvertiserWorkspace activeTab={advTab} onTabChange={setAdvTab} />}
+          {activeWorkspace === 'publisher' && <PublisherWorkspace activeTab={pubTab} onTabChange={setPubTab} />}
         </main>
 
         <footer className="border-t border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/60 px-4 sm:px-6 lg:px-8 py-4">

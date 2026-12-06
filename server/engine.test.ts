@@ -22,11 +22,9 @@ import {
   isValidPublicDomain,
   scanProhibitedContent,
   validateMediaMagicBytes,
-  verifyFlutterwaveSignature,
-  verifyPaystackSignature,
-  verifyStripeSignature,
   verifyTotpCode,
 } from './security';
+import { signLoomaPayWebhookPayload, verifyLoomaPayWebhookSignature } from './modules/loomaPayClient';
 
 function makeCandidate(overrides: Partial<CandidateCampaign> = {}): CandidateCampaign {
   return {
@@ -260,24 +258,23 @@ test('RFC 6238 TOTP 2FA generates valid 6-digit codes and rejects wrong codes', 
   assert.ok(buildOtpAuthUri('alice@example.com', secret).startsWith('otpauth://totp/'));
 });
 
-test('cryptographic payment webhook verifiers accept valid HMACs and reject tampered or stale payloads', () => {
-  const rawBody = Buffer.from(JSON.stringify({ event: 'charge.success', amount: 50000 }), 'utf8');
-
-  const paystackSecret = 'sk_test_paystack_secret';
-  const paystackSig = crypto.createHmac('sha512', paystackSecret).update(rawBody).digest('hex');
-  assert.equal(verifyPaystackSignature(rawBody, paystackSig, paystackSecret), true);
-  assert.equal(verifyPaystackSignature(Buffer.from('{"tampered":true}'), paystackSig, paystackSecret), false);
-
-  assert.equal(verifyFlutterwaveSignature('flw_hash_123', 'flw_hash_123'), true);
-  assert.equal(verifyFlutterwaveSignature('flw_hash_wrong', 'flw_hash_123'), false);
-
-  const stripeSecret = 'whsec_test_stripe';
+test('cryptographic Looma Pay webhook verifier accepts valid HMACs and rejects tampered or stale payloads', () => {
+  const rawBody = Buffer.from(
+    JSON.stringify({ id: 'evt_lp_eng_1', type: 'payment.succeeded', data: { amountMinor: 50000 } }),
+    'utf8'
+  );
+  const secret = 'whsec_test_looma_pay';
   const ts = 1_760_000_000;
-  const stripeV1 = crypto.createHmac('sha256', stripeSecret).update(`${ts}.${rawBody.toString('utf8')}`).digest('hex');
-  const stripeHeader = `t=${ts},v1=${stripeV1}`;
-  assert.equal(verifyStripeSignature(rawBody, stripeHeader, stripeSecret, 300, ts + 30), true);
-  assert.equal(verifyStripeSignature(rawBody, stripeHeader, stripeSecret, 300, ts + 900), false);
-  assert.equal(verifyStripeSignature(Buffer.from('modified'), stripeHeader, stripeSecret, 300, ts + 10), false);
+  const { signatureHeader, signature256Header } = signLoomaPayWebhookPayload(rawBody, secret, ts);
+
+  assert.equal(verifyLoomaPayWebhookSignature(rawBody, { signature: signatureHeader }, secret, 300, ts + 30), true);
+  assert.equal(verifyLoomaPayWebhookSignature(rawBody, { signature: signatureHeader }, secret, 300, ts + 900), false);
+  assert.equal(
+    verifyLoomaPayWebhookSignature(Buffer.from('modified'), { signature: signatureHeader }, secret, 300, ts + 10),
+    false
+  );
+  assert.equal(verifyLoomaPayWebhookSignature(rawBody, { signature256: signature256Header }, secret), true);
+  assert.equal(verifyLoomaPayWebhookSignature(Buffer.from('{"tampered":true}'), { signature256: signature256Header }, secret), false);
 });
 
 test('SSRF guards block private IPs and local hostnames while allowing public domains', () => {
